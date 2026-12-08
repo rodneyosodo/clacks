@@ -280,15 +280,19 @@ func seedCompatDB(t *testing.T, dbPath, version string) []compatCheck {
 		}
 		insertCompatRow(t, db, "session_message", assistant)
 		checks = append(checks, compatCheck{"session_message", "session_id='ses_compat1'", 2})
-		if have["session_part"] {
-			for _, p := range []map[string]any{
-				{"message_id": "msg_compat2", "session_id": "ses_compat1", "ordinal": int64(0), "type": "text", "time_created": int64(1000), "time_updated": int64(2000), "data": `{"type":"text","text":"compat part"}`},
-				{"message_id": "msg_compat2", "session_id": "ses_compat1", "ordinal": int64(1), "type": "tool", "time_created": int64(1000), "time_updated": int64(2000), "data": `{"type":"tool","name":"write"}`},
-			} {
-				insertCompatRow(t, db, "session_part", p)
-			}
-			checks = append(checks, compatCheck{"session_part", "message_id='msg_compat2'", 2})
+		if !have["session_part"] {
+			// Every v2 release in the matrix (2.2.7+) ships this table;
+			// if a future version drops it, fail here rather than
+			// silently losing the part-row coverage.
+			t.Fatalf("opencode %s: expected session_part table in v2 schema", version)
 		}
+		for _, p := range []map[string]any{
+			{"message_id": "msg_compat2", "session_id": "ses_compat1", "ordinal": int64(0), "type": "text", "time_created": int64(1000), "time_updated": int64(2000), "data": `{"type":"text","text":"compat part"}`},
+			{"message_id": "msg_compat2", "session_id": "ses_compat1", "ordinal": int64(1), "type": "tool", "time_created": int64(1000), "time_updated": int64(2000), "data": `{"type":"tool","name":"write"}`},
+		} {
+			insertCompatRow(t, db, "session_part", p)
+		}
+		checks = append(checks, compatCheck{"session_part", "message_id='msg_compat2'", 2})
 	case have["session"]:
 		insertCompatRow(t, db, "session", common)
 		checks = append(checks, compatCheck{"session", "id='ses_compat1'", 1})
@@ -433,20 +437,27 @@ func assertCompatPayloads(t *testing.T, dstPath, version string, major int, hasP
 	t.Helper()
 	if major < 2 {
 		data := compatQuery(t, dstPath, `SELECT data FROM part WHERE id='prt_compat1'`)
-		if !strings.Contains(data, "compat part") {
-			t.Errorf("opencode %s: part data on B = %q, want compat part text", version, data)
+		if want := `{"type":"text","text":"compat part"}`; data != want {
+			t.Errorf("opencode %s: part data on B = %q, want %q", version, data, want)
 		}
 
 		return
 	}
 	data := compatQuery(t, dstPath, `SELECT data FROM session_message WHERE id='msg_compat1'`)
-	if !strings.Contains(data, "compat folded") {
-		t.Errorf("opencode %s: folded message data on B = %q, want compat folded text", version, data)
+	if want := `{"content":[{"type":"text","text":"compat folded"}]}`; data != want {
+		t.Errorf("opencode %s: folded message data on B = %q, want %q", version, data, want)
 	}
 	if hasPartRows {
-		data = compatQuery(t, dstPath, `SELECT data FROM session_part WHERE message_id='msg_compat2' AND ordinal=0`)
-		if !strings.Contains(data, "compat part") {
-			t.Errorf("opencode %s: session_part data on B = %q, want compat part text", version, data)
+		// Both seeded parts, exact payloads: a round-trip that keeps a
+		// row but corrupts or swaps its payload must fail here.
+		for ord, want := range map[int]string{
+			0: `{"type":"text","text":"compat part"}`,
+			1: `{"type":"tool","name":"write"}`,
+		} {
+			data = compatQuery(t, dstPath, fmt.Sprintf(`SELECT data FROM session_part WHERE message_id='msg_compat2' AND ordinal=%d`, ord))
+			if data != want {
+				t.Errorf("opencode %s: session_part ordinal %d data on B = %q, want %q", version, ord, data, want)
+			}
 		}
 	}
 }
