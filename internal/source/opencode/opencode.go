@@ -322,14 +322,20 @@ func scanChildren(ctx context.Context, db *sql.DB, sc *schema, emit func(string,
 	return nil
 }
 
-// childrenChanged reports whether any child row of the session has a
-// time_updated newer than after (the session version last synced). It is
-// the cheap pre-check that lets Scan skip re-reading a session's children
-// while still catching child-only updates.
-func childrenChanged(ctx context.Context, db *sql.DB, sc *schema, sid string, after int64) (bool, error) {
+// childrenChanged reports whether the session's children need scanning
+// even though the session row itself is unchanged since the last sync:
+// either a child row's time_updated is newer than the synced session
+// version (child-only update), or a session_part row exists that was never
+// emitted (a session synced before clacks synced session_part, whose
+// parts must still be picked up after upgrading clacks). It is the cheap
+// pre-check that lets Scan skip re-reading a session's children otherwise.
+func childrenChanged(ctx context.Context, db *sql.DB, sc *schema, sid string, after int64, versions map[string]int64) (bool, error) {
 	for _, table := range []string{sc.message, sc.part, sc.sessionPart, sc.todo} {
 		if table == "" {
 			continue
+		}
+		if !isSafeIdent(table) {
+			return false, fmt.Errorf("unsafe table identifier %q", table)
 		}
 		var maxTU sql.NullInt64
 		err := db.QueryRowContext(ctx, `SELECT MAX(time_updated) FROM `+table+` WHERE session_id=?`, sid).Scan(&maxTU)
@@ -340,12 +346,45 @@ func childrenChanged(ctx context.Context, db *sql.DB, sc *schema, sid string, af
 			return true, nil
 		}
 	}
+	if sc.sessionPart != "" {
+		unemitted, err := hasUnemittedPart(ctx, db, sc, sid, versions)
+		if err != nil {
+			return false, err
+		}
+		if unemitted {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// hasUnemittedPart reports whether the session has a session_part row with
+// no recorded version — i.e. one a previous clacks version never emitted.
+func hasUnemittedPart(ctx context.Context, db *sql.DB, sc *schema, sid string, versions map[string]int64) (bool, error) {
+	if !isSafeIdent(sc.sessionPart) {
+		return false, fmt.Errorf("unsafe table identifier %q", sc.sessionPart)
+	}
+	rows, err := queryRows(ctx, db, `SELECT message_id, ordinal FROM `+sc.sessionPart+` WHERE session_id=?`, sid)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range rows {
+		mid, _ := r["message_id"].(string)
+		pk := fmt.Sprintf("%s:%d", mid, toInt64(r["ordinal"]))
+		if _, ok := versions[record.VersionKey(sc.sessionPart, pk)]; !ok {
+			return true, nil
+		}
+	}
 
 	return false, nil
 }
 
 // rowExists reports whether a row with the table's primary key still exists.
 func rowExists(ctx context.Context, db *sql.DB, table, pk string) (bool, error) {
+	if !isSafeIdent(table) {
+		return false, fmt.Errorf("unsafe table identifier %q", table)
+	}
 	pkCols, pkVals, err := pkColumns(table, pk, map[string]any{})
 	if err != nil {
 		return false, err
@@ -444,9 +483,10 @@ func (s *Source) Scan(ctx context.Context, versions map[string]int64) ([]record.
 		if sessKnown && sessTU <= knownSess {
 			// The session row is unchanged, but a child row (e.g. a
 			// session_part) may have been updated without the session's
-			// time_updated advancing. Only skip the child scan when no
-			// child is newer than the synced session version either.
-			changed, err := childrenChanged(ctx, db, sc, sid, knownSess)
+			// time_updated advancing, or parts synced before clacks
+			// handled session_part were never emitted. Only skip the
+			// child scan when neither applies.
+			changed, err := childrenChanged(ctx, db, sc, sid, knownSess, versions)
 			if err != nil {
 				return nil, err
 			}

@@ -203,6 +203,50 @@ func TestScanV2(t *testing.T) {
 	}
 }
 
+// TestScanEmitsPreExistingParts covers upgrading clacks on a machine whose
+// sessions were already synced by a version that did not know session_part:
+// the session and messages are in the version map at their current
+// time_updated, the parts are not, and nothing has changed since. Scan must
+// still emit the parts — otherwise previously synced sessions would never
+// be repaired.
+func TestScanEmitsPreExistingParts(t *testing.T) {
+	p, db := openV2Fixture(t)
+	defer db.Close()
+	seedSessionV2(t, db, "ses_1")
+
+	versions := map[string]int64{
+		record.VersionKey("project", "proj1"):              1,
+		record.VersionKey("session_v2", "ses_1"):           100,
+		record.VersionKey("session_message", "msg_ses_1"):  100,
+		record.VersionKey("session_message", "amsg_ses_1"): 100,
+	}
+	src := &Source{DBPath: p}
+	changes, err := src.Scan(t.Context(), versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var partPKs []string
+	for _, ch := range changes {
+		if ch.Table == "session_part" {
+			partPKs = append(partPKs, ch.PK)
+		}
+	}
+	if len(partPKs) != 2 {
+		t.Fatalf("pre-existing parts not emitted on upgrade scan: %+v (part pks %v)", changes, partPKs)
+	}
+	// And once they are recorded, a repeat scan is quiet again.
+	for _, pk := range partPKs {
+		versions[record.VersionKey("session_part", pk)] = 100
+	}
+	again, err := src.Scan(t.Context(), versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("repeat scan after recording parts emitted changes: %+v", again)
+	}
+}
+
 func TestScanApplyV2RoundTrip(t *testing.T) {
 	srcPath, srcDB := openV2Fixture(t)
 	defer srcDB.Close()
