@@ -1,0 +1,79 @@
+name: OpenCode Compatibility
+
+# Runs clacks against real opencode binaries, one representative release per
+# schema era (latest patch of each covered minor, plus the v2.4.0 boundary
+# where assistant parts moved to their own table):
+#
+#   v1.18.35  last 1.18.x — earliest v1 line clacks supports
+#   v1.19.6   last v1 release
+#   v2.2.7    last 2.2.x (earliest v2 with published binaries; 2.0.x/2.1.x
+#             were tag-only with no downloadable release assets)
+#   v2.3.2    last 2.3.x
+#   v2.4.0    part_rows default flip (parts moved to session_part)
+#   v2.4.6    latest 2.4.x at time of writing
+#
+# Bump the latest entries as new majors/minors ship; when opencode moves
+# its database path or schema, the failing matrix leg names the version.
+
+on:
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Weekly: catch upstream-side breakage in how binaries initialise
+    # (the pinned versions themselves do not change).
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compat:
+    name: Compat (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - v1.18.35
+          - v1.19.6
+          - v2.2.7
+          - v2.3.2
+          - v2.4.0
+          - v2.4.6
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.x
+          cache-dependency-path: go.sum
+
+      - name: Cache opencode binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/opencode-cache
+          key: opencode-${{ matrix.version }}-linux-x64
+
+      - name: Download opencode ${{ matrix.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./.github/scripts/download-opencode.sh "${{ matrix.version }}" "${RUNNER_TEMP}/opencode-cache"
+
+      - name: Run compat tests against opencode ${{ matrix.version }}
+        shell: bash
+        env:
+          OPENCODE_BIN: ${{ runner.temp }}/opencode-cache/opencode-${{ matrix.version }}/opencode
+          OPENCODE_COMPAT_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          go test -tags compat -count=1 -run TestCompatOpencodeVersion -v ./internal/source/opencode/
