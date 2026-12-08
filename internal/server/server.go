@@ -143,21 +143,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"token": tok})
 }
 
-func (s *Server) username(r *http.Request) (string, bool) {
-	v, ok := r.Context().Value(ctxUserKey{}).(string)
+func (s *Server) username(r *http.Request) string {
+	v, _ := r.Context().Value(ctxAuthKey{}).(authInfo)
 
-	return v, ok
+	return v.user
 }
 
 // token returns the bearer token that authenticated the request.
-func (s *Server) token(r *http.Request) (string, bool) {
-	v, ok := r.Context().Value(ctxTokenKey{}).(string)
+func (s *Server) token(r *http.Request) string {
+	v, _ := r.Context().Value(ctxAuthKey{}).(authInfo)
 
-	return v, ok
+	return v.token
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	st := record.Status{}
 	rows, err := s.store.db.QueryContext(r.Context(), `SELECT host, tag, MAX(idx) FROM records WHERE owner=? GROUP BY host, tag`, user)
 	if err != nil {
@@ -193,7 +193,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	var recs []*record.Record
 	if err := json.NewDecoder(r.Body).Decode(&recs); err != nil {
 		writeErr(w, 400, "bad records")
@@ -207,17 +207,25 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	// One prepared statement for the whole batch instead of re-parsing the
+	// INSERT per record.
+	stmt, err := tx.PrepareContext(r.Context(),
+		`INSERT OR IGNORE INTO records(id, owner, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		writeErr(w, 500, "db error")
+
+		return
+	}
+	defer func() { _ = stmt.Close() }()
 	for _, rec := range recs {
 		if rec.ID == "" || rec.Host == "" || rec.Tag == "" {
 			writeErr(w, 400, "record missing id/host/tag")
 
 			return
 		}
-		_, err := tx.ExecContext(r.Context(),
-			`INSERT OR IGNORE INTO records(id, owner, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?,?)`,
+		if _, err := stmt.ExecContext(r.Context(),
 			rec.ID, user, rec.Host, rec.Tag, rec.Idx, rec.Version, rec.Timestamp, rec.Nonce, rec.Data,
-		)
-		if err != nil {
+		); err != nil {
 			writeErr(w, 500, "db error")
 
 			return
@@ -235,7 +243,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	q := r.URL.Query()
 	host, tag := q.Get("host"), q.Get("tag")
 	if host == "" || tag == "" {
@@ -273,7 +281,7 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = rows.Close() }()
-	out := []*record.Record{}
+	out := make([]*record.Record, 0, count)
 	for rows.Next() {
 		rec := &record.Record{}
 		if err := rows.Scan(&rec.ID, &rec.Host, &rec.Tag, &rec.Idx, &rec.Version, &rec.Timestamp, &rec.Nonce, &rec.Data); err != nil {
@@ -292,7 +300,7 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	writeJSON(w, 200, map[string]string{"username": user})
 }
 
@@ -301,8 +309,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 // credential can be cut off in one step; the token making the request stays
 // valid.
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
-	tok, _ := s.token(r)
+	user := s.username(r)
+	tok := s.token(r)
 	var c struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -353,8 +361,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 // actually invalidates the credential on the server rather than only on the
 // client that happened to clear it.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
-	tok, _ := s.token(r)
+	user := s.username(r)
+	tok := s.token(r)
 	if _, err := s.store.db.ExecContext(r.Context(), `DELETE FROM tokens WHERE token=? AND username=?`, tok, user); err != nil {
 		writeErr(w, 500, "db error")
 
@@ -365,7 +373,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWipe(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	if _, err := s.store.db.ExecContext(r.Context(), `DELETE FROM records WHERE owner=?`, user); err != nil {
 		writeErr(w, 500, "db error")
 

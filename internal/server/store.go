@@ -50,7 +50,11 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"); err != nil {
+	// synchronous=NORMAL pairs with WAL (see record/store.go): uploads no
+	// longer pay an fsync per transaction. Records are re-uploadable by
+	// clients, so a power loss can at worst require a re-sync, and the
+	// database cannot corrupt.
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"); err != nil {
 		_ = db.Close()
 
 		return nil, err

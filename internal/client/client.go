@@ -29,17 +29,26 @@ type Client struct {
 // is skipped — meant for tunnels (ngrok/cloudflared) and self-signed servers
 // in containers without a CA bundle. Never use it on networks you don't trust.
 func New(base, token string, insecure bool) *Client {
-	c := &Client{base: base, token: token, client: http.DefaultClient}
-	if insecure {
-		tr := http.DefaultTransport
-		if t, ok := tr.(*http.Transport); ok {
-			clone := t.Clone()
+	// Clone the default transport and tune it for clacks' traffic: up to 4
+	// downloads run concurrently (the default keeps only 2 idle conns per
+	// host, so later pages pay fresh TLS handshakes), idle conns survive a
+	// daemon's 5-minute interval, and automatic gzip is off because record
+	// bodies are base64 ciphertext — incompressible, so gzipping them only
+	// burns CPU on both ends. Cloning per Client is fine now that the
+	// daemon builds its session once instead of per sync.
+	transport := http.DefaultTransport
+	if def, ok := http.DefaultTransport.(*http.Transport); ok {
+		clone := def.Clone()
+		clone.MaxIdleConnsPerHost = 4
+		clone.IdleConnTimeout = 10 * time.Minute
+		clone.DisableCompression = true
+		if insecure {
 			clone.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
-			c.client = &http.Client{Transport: clone}
 		}
+		transport = clone
 	}
 
-	return c
+	return &Client{base: base, token: token, client: &http.Client{Transport: transport}}
 }
 
 // Register creates an account and returns a token.
@@ -156,9 +165,19 @@ var retryBackoffBase = 500 * time.Millisecond
 // upload (INSERT OR IGNORE) and download/status (read-only) — where a retried
 // or partially-delivered request cannot corrupt state.
 func (c *Client) doIdempotent(ctx context.Context, method, path string, body, out any) error {
+	// Marshal once: retries re-send the same bytes instead of paying a
+	// full re-marshal of (potentially large) record batches per attempt.
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		if err != nil {
+			return err
+		}
+	}
 	var err error
 	for attempt := 0; ; attempt++ {
-		if err = c.do(ctx, method, path, body, out); err == nil {
+		if err = c.doRaw(ctx, method, path, raw, out); err == nil {
 			return nil
 		}
 		if ctx.Err() != nil || attempt >= maxRetries || !retryable(err) {
@@ -176,12 +195,21 @@ func (c *Client) doIdempotent(ctx context.Context, method, path string, body, ou
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
-	var rdr io.Reader
+	var raw []byte
 	if body != nil {
-		raw, err := json.Marshal(body)
+		var err error
+		raw, err = json.Marshal(body)
 		if err != nil {
 			return err
 		}
+	}
+
+	return c.doRaw(ctx, method, path, raw, out)
+}
+
+func (c *Client) doRaw(ctx context.Context, method, path string, raw []byte, out any) error {
+	var rdr io.Reader
+	if raw != nil {
 		rdr = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rdr)
@@ -197,15 +225,28 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
 	if resp.StatusCode >= 300 {
-		return &httpError{code: resp.StatusCode, body: string(raw)}
+		// Only a bounded slice of the error body is ever surfaced.
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+
+		return &httpError{code: resp.StatusCode, body: string(b)}
 	}
-	if out != nil && len(raw) > 0 {
-		return json.Unmarshal(raw, out)
+	if out == nil {
+		// Drain (bounded) so the connection can return to the pool,
+		// without materialising a success body nobody reads.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+
+		return nil
+	}
+	// Stream-decode instead of ReadAll + Unmarshal: one allocation pass
+	// over the (potentially multi-megabyte) body instead of a full copy
+	// plus a decode.
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil // empty success body
+		}
+
+		return err
 	}
 
 	return nil

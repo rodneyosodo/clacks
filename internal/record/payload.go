@@ -122,24 +122,127 @@ type Batch struct {
 // one exactly once and returning the bytes ready for compression.
 func BatchChanges(changes []Change) ([]Batch, error) {
 	var out []Batch
+	if n := len(changes); n > 0 {
+		out = make([]Batch, 0, (n+MaxBatchRows-1)/MaxBatchRows)
+	}
+	// One change marshalled by the packing fallback that did not fit the
+	// previous batch; carried over so it is marshalled exactly once.
+	var pending []byte
 	for len(changes) > 0 {
-		end := min(len(changes), MaxBatchRows)
-		// Refine by encoded size, keeping the marshal that fit.
-		var raw []byte
-		for {
-			b, err := json.Marshal(Payload{Changes: changes[:end]})
+		if pending == nil {
+			batch, n, probePending, err := tryBulkBatch(changes)
 			if err != nil {
 				return nil, err
 			}
-			raw = b
-			if len(raw) <= MaxBatchBytes || end == 1 {
-				break
+			if n > 0 {
+				out = append(out, batch)
+				changes = changes[n:]
+
+				continue
 			}
-			end = max(end/2, 1)
+			pending = probePending
 		}
-		out = append(out, Batch{Changes: changes[:end], JSON: raw})
-		changes = changes[end:]
+		// The batch is over MaxBatchBytes (or a carried-over change must be
+		// packed first). Halving and re-marshalling measured ~63MB of throw-
+		// away allocations on 200 large rows, so pack per-change instead:
+		// each change is marshalled once and joined under the same
+		// {"changes":[...]} envelope Payload produces.
+		batch, n, nextPending, err := packChanges(changes, pending)
+		if err != nil {
+			return nil, err
+		}
+		pending = nextPending
+		out = append(out, batch)
+		changes = changes[n:]
 	}
 
 	return out, nil
+}
+
+// tryBulkBatch marshals up to MaxBatchRows changes in one Marshal, the fast
+// path when the batch fits. It first probes with the first change: if that
+// alone implies an over-size batch, the bulk marshal (which would be thrown
+// away) is skipped and the probe is returned as the pending marshal for
+// packChanges — marshalling a discarded oversize batch measured ~62MB of
+// allocations for 200 large rows. A small first change costs one extra small
+// marshal per batch. A small first change followed by huge ones returns
+// n == 0 with no pending, and packChanges re-marshals per change.
+func tryBulkBatch(changes []Change) (Batch, int, []byte, error) {
+	end := min(len(changes), MaxBatchRows)
+	probe, err := json.Marshal(changes[0])
+	if err != nil {
+		return Batch{}, 0, nil, err
+	}
+	if end > 1 && len(probe)*end > MaxBatchBytes {
+		return Batch{}, 0, probe, nil
+	}
+	raw, err := json.Marshal(Payload{Changes: changes[:end]})
+	if err != nil {
+		return Batch{}, 0, nil, err
+	}
+	if len(raw) <= MaxBatchBytes || end == 1 {
+		return Batch{Changes: changes[:end], JSON: raw}, end, nil, nil
+	}
+
+	return Batch{}, 0, nil, nil
+}
+
+// packChanges marshals changes one at a time into a Payload JSON envelope,
+// stopping before MaxBatchBytes (a single oversize change is allowed, as in
+// BatchChanges) or MaxBatchRows. pending, when set, is the already-marshalled
+// first change. It returns the batch, how many changes it consumed, and the
+// marshalled bytes of the first change that did not fit (nil if none).
+func packChanges(changes []Change, pending []byte) (Batch, int, []byte, error) {
+	// {"changes":[]} overhead.
+	const overhead = len(`{"changes":[]}`)
+	buf := make([]byte, 0, min(MaxBatchBytes, overhead+len(changes)*64))
+	buf = append(buf, `{"changes":[`...)
+	count := 0
+	for i := range changes {
+		if count >= MaxBatchRows {
+			break
+		}
+		var b []byte
+		if i == 0 && pending != nil {
+			b = pending
+		} else {
+			var err error
+			b, err = json.Marshal(changes[i])
+			if err != nil {
+				return Batch{}, 0, nil, err
+			}
+		}
+		extra := len(b)
+		if count > 0 {
+			extra++ // comma
+		}
+		if count > 0 && len(buf)+extra+2 > MaxBatchBytes {
+			// Does not fit: hand this change's marshal to the next batch.
+			return Batch{Changes: changes[:count], JSON: append(buf, ']', '}')}, count, b, nil
+		}
+		if count > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, b...)
+		count++
+		if count == 1 {
+			// Grow once to the estimated final size instead of doubling
+			// (and copying) our way to 1MB per batch.
+			want := min(len(buf)+len(b)*(min(len(changes), MaxBatchRows)-1)+2, MaxBatchBytes)
+			if cap(buf) < want {
+				grown := make([]byte, len(buf), want)
+				copy(grown, buf)
+				buf = grown
+			}
+		}
+	}
+	if count == 0 {
+		// changes was empty or the first change failed above; BatchChanges
+		// only calls packChanges with len(changes) > 0, so count >= 1 here
+		// unless MaxBatchRows == 0 (it is not).
+		return Batch{}, 0, nil, errors.New("clacks: empty batch")
+	}
+	// If we stopped at MaxBatchRows the caller re-enters BatchChanges' loop,
+	// which will try the bulk marshal again; no pending marshal is carried.
+	return Batch{Changes: changes[:count], JSON: append(buf, ']', '}')}, count, nil, nil
 }

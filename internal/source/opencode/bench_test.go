@@ -1,0 +1,134 @@
+package opencode
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/rodneyosodo/clacks/internal/record"
+	_ "modernc.org/sqlite"
+)
+
+// benchDB builds a v1 fixture DB with nSessions sessions, each with
+// msgsPer messages and partsPer parts, all at time_updated=100.
+func benchDB(b *testing.B, nSessions, msgsPer, partsPer int) string {
+	b.Helper()
+	p := filepath.Join(b.TempDir(), "opencode.db")
+	db, err := sql.Open("sqlite", p+"?cache=shared")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { db.Close() })
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;"); err != nil {
+		b.Fatal(err)
+	}
+	if err := CreateSchema(ctx, db); err != nil {
+		b.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO project(id, worktree, time_created, time_updated) VALUES('proj1','/home/alice/work',1,1)`); err != nil {
+		b.Fatal(err)
+	}
+	data := `{"type":"text","text":"` + strings.Repeat("hello world ", 50) + `"}`
+	for si := range nSessions {
+		sid := fmt.Sprintf("ses_%d", si)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO session(id, project_id, directory, title, version, time_created, time_updated) VALUES(?, 'proj1','/home/alice/work','t','v',1,100)`, sid); err != nil {
+			b.Fatal(err)
+		}
+		for mi := range msgsPer {
+			mid := fmt.Sprintf("%s_msg_%d", sid, mi)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO message(id, session_id, time_created, time_updated, data) VALUES(?,?,1,100,?)`, mid, sid, data); err != nil {
+				b.Fatal(err)
+			}
+			for pi := range partsPer {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO part(id, message_id, session_id, time_created, time_updated, data) VALUES(?,?,?,1,100,?)`,
+					fmt.Sprintf("%s_prt_%d", mid, pi), mid, sid, data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+
+	return p
+}
+
+func BenchmarkScanCold(b *testing.B) {
+	p := benchDB(b, 100, 10, 2)
+	src := &Source{DBPath: p}
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := src.Scan(context.Background(), map[string]int64{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(out) == 0 {
+			b.Fatal("no changes scanned")
+		}
+	}
+}
+
+func BenchmarkScanSteadyState(b *testing.B) {
+	// Daemon steady state: everything already synced, one session touched.
+	// versions marks all rows at their current time_updated.
+	p := benchDB(b, 100, 10, 2)
+	src := &Source{DBPath: p}
+	versions := map[string]int64{"project\x00proj1": 1}
+	for si := range 100 {
+		sid := fmt.Sprintf("ses_%d", si)
+		versions[record.VersionKey("session", sid)] = 100
+		for mi := range 10 {
+			mid := fmt.Sprintf("%s_msg_%d", sid, mi)
+			versions[record.VersionKey("message", mid)] = 100
+			for pi := range 2 {
+				versions[record.VersionKey("part", fmt.Sprintf("%s_prt_%d", mid, pi))] = 100
+			}
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := src.Scan(context.Background(), versions)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(out) != 0 {
+			b.Fatalf("expected no changes, got %d", len(out))
+		}
+	}
+}
+
+func BenchmarkApply(b *testing.B) {
+	p := benchDB(b, 50, 10, 2)
+	dst := filepath.Join(b.TempDir(), "dst.db")
+	// Build the change set once from a cold scan of the source DB.
+	src := &Source{DBPath: p}
+	changes, err := src.Scan(context.Background(), map[string]int64{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Destination needs the schema; Apply requires tables to exist.
+	db, err := sql.Open("sqlite", dst+"?cache=shared")
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := CreateSchema(context.Background(), db); err != nil {
+		b.Fatal(err)
+	}
+	db.Close()
+	target := &Source{DBPath: dst}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := target.Apply(context.Background(), changes); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

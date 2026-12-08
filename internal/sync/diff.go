@@ -1,7 +1,7 @@
 package sync
 
 import (
-	"sort"
+	"cmp"
 
 	"github.com/rodneyosodo/clacks/internal/record"
 )
@@ -24,29 +24,44 @@ type Decision struct {
 	Remote *uint64 // max remote idx when relevant
 }
 
+func cmpSeries(a, b record.Series) int {
+	if c := cmp.Compare(a.Host, b.Host); c != 0 {
+		return c
+	}
+
+	return cmp.Compare(a.Tag, b.Tag)
+}
+
 // Diff compares local and remote status for every known series.
 //
 //   - local ahead (or remote missing the series) -> Upload
 //   - remote ahead (or local missing) -> Download
 //   - equal -> Noop
+//
+// Both series lists are sorted, so a merge walk produces the decisions in
+// order directly: no union map and no second sort.
 func Diff(local, remote record.Status) []Decision {
-	series := map[record.Series]bool{}
-	for _, s := range local.SortedSeries() {
-		series[s] = true
-	}
-	for _, s := range remote.SortedSeries() {
-		series[s] = true
-	}
-	var out []Decision
-	for s := range series {
-		l, lok := local.MaxIdx(s.Host, s.Tag)
-		r, rok := remote.MaxIdx(s.Host, s.Tag)
+	ls, rs := local.SortedSeries(), remote.SortedSeries()
+	out := make([]Decision, 0, max(len(ls), len(rs)))
+	i, j := 0, 0
+	for i < len(ls) || j < len(rs) {
 		switch {
-		case lok && !rok:
+		case j >= len(rs) || (i < len(ls) && cmpSeries(ls[i], rs[j]) < 0):
+			s := ls[i]
+			i++
+			l, _ := local.MaxIdx(s.Host, s.Tag)
 			out = append(out, Decision{Op: Upload, Host: s.Host, Tag: s.Tag, Local: &l})
-		case !lok && rok:
+		case i >= len(ls) || cmpSeries(rs[j], ls[i]) < 0:
+			s := rs[j]
+			j++
+			r, _ := remote.MaxIdx(s.Host, s.Tag)
 			out = append(out, Decision{Op: Download, Host: s.Host, Tag: s.Tag, Remote: &r})
-		case lok && rok:
+		default: // same series in both
+			s := ls[i]
+			l, _ := local.MaxIdx(s.Host, s.Tag)
+			r, _ := remote.MaxIdx(s.Host, s.Tag)
+			i++
+			j++
 			switch {
 			case l > r:
 				out = append(out, Decision{Op: Upload, Host: s.Host, Tag: s.Tag, Local: &l, Remote: &r})
@@ -57,13 +72,6 @@ func Diff(local, remote record.Status) []Decision {
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Host != out[j].Host {
-			return out[i].Host < out[j].Host
-		}
-
-		return out[i].Tag < out[j].Tag
-	})
 
 	return out
 }

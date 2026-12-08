@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rodneyosodo/clacks/internal/client"
+	"github.com/rodneyosodo/clacks/internal/crypto"
 	"github.com/rodneyosodo/clacks/internal/record"
 	"github.com/rodneyosodo/clacks/internal/source"
 )
@@ -99,13 +100,15 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 	if err != nil {
 		return err
 	}
+	// One MAX(idx) lookup for the whole scan, incremented locally per
+	// batch, instead of one query per record.
+	next, err := s.Store.NextIdx(ctx, s.HostID, src.Tag())
+	if err != nil {
+		return err
+	}
 	for _, batch := range batches {
-		next, err := s.Store.NextIdx(ctx, s.HostID, src.Tag())
-		if err != nil {
-			return err
-		}
 		id := uuid.Must(uuid.NewV7()).String()
-		aad := aadFor(id, s.HostID, src.Tag(), next)
+		aad := crypto.AAD(id, s.HostID, src.Tag(), next)
 		// batch.JSON was marshalled once by BatchChanges; don't redo it.
 		nonce, data, err := record.EncodeJSON(s.Key, aad, batch.JSON)
 		if err != nil {
@@ -119,11 +122,15 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 		if err := s.Store.Append(ctx, rec); err != nil {
 			return err
 		}
-		// Echo suppression: scanned rows are "already synced".
-		for _, ch := range batch.Changes {
-			if err := s.Store.SetRowVersion(ctx, ch.Table, ch.PK, ch.TimeUpdated); err != nil {
-				return err
-			}
+		next++
+		// Echo suppression: scanned rows are "already synced". One
+		// transaction per batch instead of one autocommit per change.
+		entries := make([]record.RowVersionEntry, len(batch.Changes))
+		for i, ch := range batch.Changes {
+			entries[i] = record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated}
+		}
+		if err := s.Store.SetRowVersions(ctx, entries); err != nil {
+			return err
 		}
 	}
 
@@ -131,22 +138,7 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 }
 
 func aadFor(id, host, tag string, idx uint64) []byte {
-	return []byte(id + "|" + host + "|" + tag + "|" + itoa(idx))
-}
-
-func itoa(n uint64) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-
-	return string(b[i:])
+	return crypto.AAD(id, host, tag, idx)
 }
 
 // pageSize is how many records a store query fetches at once. 1000 is the
@@ -309,26 +301,37 @@ func (s *Session) download(ctx context.Context, host, tag string, local record.S
 	next.Store(start)
 
 	return runPages(ctx, downloadConcurrency, func(ctx context.Context) (uint64, bool, error) {
-		from := next.Load()
-		if from > remoteMax {
-			return 0, false, nil
+		// Claim a distinct page-sized range with a CAS. The previous
+		// Load-then-Store let every worker fetch the same first page
+		// (and regress the cursor), duplicating bandwidth and inserts.
+		var from uint64
+		for {
+			from = next.Load()
+			if from > remoteMax {
+				return 0, false, nil
+			}
+			if next.CompareAndSwap(from, from+pageSize) {
+				break
+			}
 		}
 		recs, err := s.Client.Download(ctx, host, tag, from, pageSize)
 		if err != nil {
 			return 0, false, err
 		}
 		if len(recs) == 0 {
-			return 0, false, nil
-		}
-		for _, r := range recs {
-			if err := s.Store.Append(ctx, r); err != nil {
-				return 0, false, err
+			// Range is empty (sparse tail); nothing more to claim there.
+			if next.Load() > remoteMax && from+pageSize > remoteMax {
+				return 0, false, nil
 			}
+
+			return 0, from+pageSize <= remoteMax, nil
+		}
+		if err := s.Store.AppendBatch(ctx, recs); err != nil {
+			return 0, false, err
 		}
 		last := recs[len(recs)-1].Idx
-		next.Store(last + 1)
 
-		return last, last < remoteMax, nil
+		return last, from+pageSize <= remoteMax, nil
 	})
 }
 
@@ -384,27 +387,38 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 				logSourceWarnings(src)
 			}
 			deferred := deferredSkipKeys(src)
+			// Echo suppression for applied rows; deferred rows keep no
+			// row version so they are not mistaken for synced. One
+			// transaction for the whole batch instead of one autocommit
+			// per change.
+			entries := make([]record.RowVersionEntry, 0, len(changes))
+			for _, ch := range changes {
+				if deferred[record.VersionKey(ch.Table, ch.PK)] {
+					continue
+				}
+				entries = append(entries, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
+			}
+			if err := s.Store.SetRowVersions(ctx, entries); err != nil {
+				return err
+			}
 			// Advance the cursor only over records the source fully
 			// applied. A record containing a deferred change (e.g.
 			// session_part rows this database cannot hold yet) stops the
 			// watermark: later records still applied above, and
 			// re-applying them next sync is idempotent, but the deferred
-			// records replay once the source can hold them.
+			// records replay once the source can hold them. Only the
+			// final watermark matters, so write it once per batch
+			// instead of once per record.
+			var advanceTo uint64
+			advance := false
 			for i, r := range recs {
 				if hasAnyKey(recChanges[i], deferred) {
 					break
 				}
-				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), r.Idx); err != nil {
-					return err
-				}
+				advanceTo, advance = r.Idx, true
 			}
-			// Echo suppression for applied rows; deferred rows keep no
-			// row version so they are not mistaken for synced.
-			for _, ch := range changes {
-				if deferred[record.VersionKey(ch.Table, ch.PK)] {
-					continue
-				}
-				if err := s.Store.SetRowVersion(ctx, ch.Table, ch.PK, ch.TimeUpdated); err != nil {
+			if advance {
+				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), advanceTo); err != nil {
 					return err
 				}
 			}

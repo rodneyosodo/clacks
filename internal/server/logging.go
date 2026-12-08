@@ -1,16 +1,10 @@
 package server
 
 import (
-	"context"
 	"log/slog"
 	"net/http"
 	"time"
 )
-
-// logUserKey carries a *string the access log reads after the handler runs.
-// withAuth fills it in with the authenticated username, so the access log can
-// name the caller even though the middleware sits outside the auth wrapper.
-type logUserKey struct{}
 
 // requestLog emits one structured line per request: method, path, status,
 // duration, bytes written, remote address and (when authenticated) the
@@ -25,8 +19,6 @@ func requestLog(next http.Handler) http.Handler {
 		}
 
 		start := time.Now()
-		user := new(string)
-		r = r.WithContext(context.WithValue(r.Context(), logUserKey{}, user))
 		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
 
@@ -37,7 +29,7 @@ func requestLog(next http.Handler) http.Handler {
 			slog.Duration("duration", time.Since(start)),
 			slog.Int("bytes", rec.bytes),
 			slog.String("remote", remoteIP(r)),
-			slog.String("user", *user),
+			slog.String("user", rec.user),
 		}
 		switch {
 		case rec.status >= 500:
@@ -69,6 +61,9 @@ type statusRecorder struct {
 
 	status int
 	bytes  int
+	// user is filled in by withAuth (when the recorder is the writer it
+	// sees) so the access log can name the caller.
+	user string
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
