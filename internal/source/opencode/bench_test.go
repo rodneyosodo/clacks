@@ -126,7 +126,13 @@ func BenchmarkApply(b *testing.B) {
 	db.Close()
 	target := &Source{DBPath: dst}
 	b.ReportAllocs()
+	// Advance every change's time_updated per iteration so the newer-wins
+	// check writes instead of skipping against the previous iteration's
+	// identical timestamps (which would measure a no-op Apply).
 	for b.Loop() {
+		for i := range changes {
+			changes[i].TimeUpdated += 100
+		}
 		if err := target.Apply(context.Background(), changes); err != nil {
 			b.Fatal(err)
 		}

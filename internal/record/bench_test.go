@@ -122,9 +122,15 @@ func BenchmarkStoreAppendBatch(b *testing.B) {
 			Nonce: make([]byte, 24), Data: make([]byte, 4096)}
 	}
 	b.ReportAllocs()
-	// Each iteration re-inserts the same ids (ignored), so this measures
-	// the transaction+prepare cost of a 100-record page, as in a download.
+	// Vary ids/indices per iteration so INSERTs actually happen (reusing
+	// the same ids would measure the INSERT OR IGNORE no-op path).
+	iter := 0
 	for b.Loop() {
+		for i, r := range recs {
+			r.ID = fmt.Sprintf("r-%d-%d", iter, i)
+			r.Idx = uint64(iter*100 + i)
+		}
+		iter++
 		if err := s.AppendBatch(ctx, recs); err != nil {
 			b.Fatal(err)
 		}

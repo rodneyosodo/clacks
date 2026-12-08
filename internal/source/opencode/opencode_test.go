@@ -750,3 +750,53 @@ func TestPropagateDeletes(t *testing.T) {
 		t.Fatal("tombstone not applied")
 	}
 }
+
+func TestParseLeadingIntWhitespace(t *testing.T) {
+	cases := map[string]int64{
+		"42":     42,
+		" 42":    42,
+		"\t-7":   -7,
+		"  +12x": 12,
+		"":       0,
+		"   ":    0,
+		"abc":    0,
+		"007":    7,
+	}
+	for in, want := range cases {
+		if got := parseLeadingInt(in); got != want {
+			t.Errorf("parseLeadingInt(%q) = %d, want %d", in, got, want)
+		}
+		if got := toInt64(in); got != want {
+			t.Errorf("toInt64(%q) = %d, want %d", in, got, want)
+		}
+		if got := toInt64([]byte(in)); got != want {
+			t.Errorf("toInt64([]byte(%q)) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestApplySecondProjectChangeKeepsInsertedWorktree(t *testing.T) {
+	dstPath, _ := openFixture(t)
+	dst := &Source{DBPath: dstPath, LocalHome: "/home/bob"}
+	// Two changes for the same new project in one Apply: the first inserts
+	// it with the locally rewritten worktree; the second must keep that
+	// local worktree, not overwrite it with its own remote path.
+	changes := []record.Change{
+		{Table: "project", PK: "proj1", TimeUpdated: 100, Columns: map[string]any{
+			"id": "proj1", "worktree": "/home/alice/work", "time_created": int64(1), "time_updated": int64(100)}},
+		{Table: "project", PK: "proj1", TimeUpdated: 200, Columns: map[string]any{
+			"id": "proj1", "worktree": "/home/alice/other", "time_created": int64(1), "time_updated": int64(200)}},
+	}
+	if err := dst.Apply(t.Context(), changes); err != nil {
+		t.Fatal(err)
+	}
+	db2, _ := sql.Open("sqlite", "file:"+dstPath+"?mode=ro")
+	defer db2.Close()
+	var wt string
+	if err := db2.QueryRowContext(t.Context(), `SELECT worktree FROM project WHERE id='proj1'`).Scan(&wt); err != nil {
+		t.Fatal(err)
+	}
+	if wt != "/home/bob/work" {
+		t.Fatalf("worktree = %q, want the first change's local rewrite /home/bob/work", wt)
+	}
+}

@@ -271,10 +271,28 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		}
 		count = n
 	}
-	rows, err := s.store.db.QueryContext(r.Context(),
-		`SELECT id, host, tag, idx, version, timestamp, nonce, data FROM records WHERE owner=? AND host=? AND tag=? AND idx>=? ORDER BY idx ASC LIMIT ?`,
-		user, host, tag, start, count,
-	)
+	// Optional exclusive upper bound: lets a worker claim an index interval
+	// without spilling into the next worker's range when indices are sparse.
+	end := uint64(0)
+	hasEnd := false
+	if v := q.Get("end"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || n <= start {
+			writeErr(w, 400, "bad end")
+
+			return
+		}
+		end, hasEnd = n, true
+	}
+	query := `SELECT id, host, tag, idx, version, timestamp, nonce, data FROM records WHERE owner=? AND host=? AND tag=? AND idx>=?`
+	args := []any{user, host, tag, start}
+	if hasEnd {
+		query += ` AND idx<?`
+		args = append(args, end)
+	}
+	query += ` ORDER BY idx ASC LIMIT ?`
+	args = append(args, count)
+	rows, err := s.store.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		writeErr(w, 500, "db error")
 

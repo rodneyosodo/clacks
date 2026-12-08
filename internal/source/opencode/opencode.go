@@ -206,9 +206,14 @@ func toInt64(v any) int64 {
 }
 
 // parseLeadingInt parses an optional sign and leading digits, like the
-// leading-number behaviour of fmt.Sscan on a plain decimal.
+// leading-number behaviour of fmt.Sscan on a plain decimal. Leading
+// whitespace is skipped, as Sscan does: SQLite may hand back text-typed
+// integers like " 42", and returning 0 would corrupt compound PKs.
 func parseLeadingInt(s string) int64 {
 	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\v' || s[i] == '\f') {
+		i++
+	}
 	neg := false
 	if i < len(s) && (s[i] == '-' || s[i] == '+') {
 		neg = s[i] == '-'
@@ -1271,14 +1276,7 @@ func (s *Source) rewriteRowPaths(ctx context.Context, tx *sql.Tx, sc *schema, ta
 	case "project":
 		id, _ := cols["id"].(string)
 		if id != "" {
-			existing, queried := projectWorktree[id]
-			if !queried {
-				if err := tx.QueryRowContext(ctx, `SELECT worktree FROM project WHERE id=?`, id).Scan(&existing); err != nil {
-					existing = ""
-				}
-				projectWorktree[id] = existing
-			}
-			if existing != "" {
+			if existing := s.localWorktree(ctx, tx, id, projectWorktree); existing != "" {
 				cols["worktree"] = existing
 
 				return
@@ -1288,4 +1286,25 @@ func (s *Source) rewriteRowPaths(ctx context.Context, tx *sql.Tx, sc *schema, ta
 			cols["worktree"] = s.RewritePath(w)
 		}
 	}
+}
+
+// localWorktree returns the already-local worktree for a project, or "".
+// Only a found worktree is cached: caching "" for a project this Apply is
+// about to insert would let a later change for the same project reuse the
+// stale empty value and overwrite the just-inserted local worktree with
+// the remote path. An uncached miss re-queries inside the transaction and
+// sees the earlier insert.
+func (s *Source) localWorktree(ctx context.Context, tx *sql.Tx, id string, cache map[string]string) string {
+	if existing, ok := cache[id]; ok {
+		return existing
+	}
+	var existing string
+	if err := tx.QueryRowContext(ctx, `SELECT worktree FROM project WHERE id=?`, id).Scan(&existing); err != nil {
+		return ""
+	}
+	if existing != "" {
+		cache[id] = existing
+	}
+
+	return existing
 }

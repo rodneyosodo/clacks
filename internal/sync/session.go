@@ -107,20 +107,40 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 		return err
 	}
 	for _, batch := range batches {
-		id := uuid.Must(uuid.NewV7()).String()
-		aad := crypto.AAD(id, s.HostID, src.Tag(), next)
-		// batch.JSON was marshalled once by BatchChanges; don't redo it.
-		nonce, data, err := record.EncodeJSON(s.Key, aad, batch.JSON)
-		if err != nil {
-			return err
+		// Insert with conflict detection: a concurrent scan (another
+		// process on the same store, or a second Sync in this process)
+		// may have taken `next` after our NextIdx lookup. INSERT OR
+		// IGNORE would silently drop this batch, and marking its rows
+		// synced would lose them forever — so on conflict, re-read the
+		// next index and re-encrypt under it (new id/AAD, same JSON).
+		inserted := false
+		for range 16 {
+			id := uuid.Must(uuid.NewV7()).String()
+			aad := crypto.AAD(id, s.HostID, src.Tag(), next)
+			// batch.JSON was marshalled once by BatchChanges; don't redo it.
+			nonce, data, err := record.EncodeJSON(s.Key, aad, batch.JSON)
+			if err != nil {
+				return err
+			}
+			rec := &record.Record{
+				ID: id, Host: s.HostID, Tag: src.Tag(), Idx: next,
+				Version: s.Version, Timestamp: record.NowMicros(),
+				Nonce: nonce, Data: data,
+			}
+			inserted, err = s.Store.AppendInserted(ctx, rec)
+			if err != nil {
+				return err
+			}
+			if inserted {
+				break
+			}
+			next, err = s.Store.NextIdx(ctx, s.HostID, src.Tag())
+			if err != nil {
+				return err
+			}
 		}
-		rec := &record.Record{
-			ID: id, Host: s.HostID, Tag: src.Tag(), Idx: next,
-			Version: s.Version, Timestamp: record.NowMicros(),
-			Nonce: nonce, Data: data,
-		}
-		if err := s.Store.Append(ctx, rec); err != nil {
-			return err
+		if !inserted {
+			return fmt.Errorf("scan %s: could not allocate a record index after repeated conflicts", src.Tag())
 		}
 		next++
 		// Echo suppression: scanned rows are "already synced". One
@@ -290,9 +310,15 @@ func (s *Session) upload(ctx context.Context, host, tag string, remote record.St
 // mark up front means we can size the work exactly instead of probing until a
 // short page comes back.
 func (s *Session) download(ctx context.Context, host, tag string, local record.Status, remoteMax uint64) error {
-	start := uint64(0)
-	if l, ok := local.MaxIdx(host, tag); ok {
-		start = l + 1
+	// Resume from the first missing index, not max+1: page workers commit
+	// out of order, so a failed lower page beside a committed higher page
+	// would otherwise be skipped forever (and apply's cursor would jump
+	// over it). `local` is kept for the call signature; the contiguous
+	// start is read from the store itself.
+	_ = local
+	start, err := s.Store.ContiguousStart(ctx, host, tag)
+	if err != nil {
+		return err
 	}
 	if start > remoteMax {
 		return nil
@@ -314,7 +340,11 @@ func (s *Session) download(ctx context.Context, host, tag string, local record.S
 				break
 			}
 		}
-		recs, err := s.Client.Download(ctx, host, tag, from, pageSize)
+		// Bound the query to this worker's claimed interval: with sparse
+		// remote indices an unbounded LIMIT page would spill into the
+		// next worker's range and download the same records twice.
+		end := min(from+pageSize, remoteMax+1)
+		recs, err := s.Client.DownloadRange(ctx, host, tag, from, end, pageSize)
 		if err != nil {
 			return 0, false, err
 		}
@@ -411,11 +441,16 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			// instead of once per record.
 			var advanceTo uint64
 			advance := false
+			// Stop at the first index gap too: advancing past a missing
+			// record would skip it forever once it downloads. Records
+			// beyond the gap still applied above and replay idempotently.
+			expected := batchStart
 			for i, r := range recs {
-				if hasAnyKey(recChanges[i], deferred) {
+				if r.Idx != expected || hasAnyKey(recChanges[i], deferred) {
 					break
 				}
 				advanceTo, advance = r.Idx, true
+				expected++
 			}
 			if advance {
 				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), advanceTo); err != nil {

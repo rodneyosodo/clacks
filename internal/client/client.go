@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -89,10 +90,21 @@ func (c *Client) Upload(ctx context.Context, recs []*record.Record) error {
 
 // Download fetches one page of a series.
 func (c *Client) Download(ctx context.Context, host, tag string, start uint64, count int) ([]*record.Record, error) {
+	return c.DownloadRange(ctx, host, tag, start, 0, count)
+}
+
+// DownloadRange fetches one page of a series bounded to idx in [start, end).
+// end == 0 means unbounded (the historical behaviour). Bounding matters
+// with sparse remote indices: an unbounded LIMIT page spills into the next
+// claimed range, downloading the same records twice.
+func (c *Client) DownloadRange(ctx context.Context, host, tag string, start, end uint64, count int) ([]*record.Record, error) {
 	q := url.Values{}
 	q.Set("host", host)
 	q.Set("tag", tag)
 	q.Set("start", strconv.FormatUint(start, 10))
+	if end != 0 {
+		q.Set("end", strconv.FormatUint(end, 10))
+	}
 	q.Set("count", strconv.Itoa(count))
 	var out []*record.Record
 	err := c.doIdempotent(ctx, "GET", "/api/v0/record/next?"+q.Encode(), nil, &out)
@@ -226,28 +238,54 @@ func (c *Client) doRaw(ctx context.Context, method, path string, raw []byte, out
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		// Only a bounded slice of the error body is ever surfaced.
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		// Only a bounded slice of the error body is ever surfaced. A read
+		// failure here is a transport error, not the HTTP status: surface
+		// it so retry logic can classify it as transient.
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		if err != nil {
+			return err
+		}
 
 		return &httpError{code: resp.StatusCode, body: string(b)}
 	}
 	if out == nil {
 		// Drain (bounded) so the connection can return to the pool,
-		// without materialising a success body nobody reads.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		// without materialising a success body nobody reads. A truncated
+		// body is an error, not a silent success.
+		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20)); err != nil {
+			return err
+		}
 
 		return nil
 	}
 	// Stream-decode instead of ReadAll + Unmarshal: one allocation pass
 	// over the (potentially multi-megabyte) body instead of a full copy
-	// plus a decode.
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	// plus a decode. Decode into a fresh value and assign only on full
+	// success: a truncated first attempt can leave partial map entries
+	// behind, and a retry decoding into the same map would keep stale
+	// keys the successful response does not contain.
+	fresh := reflect.New(reflect.ValueOf(out).Elem().Type())
+	dec := json.NewDecoder(resp.Body)
+	if err := dec.Decode(fresh.Interface()); err != nil {
 		if errors.Is(err, io.EOF) {
+			reflect.ValueOf(out).Elem().Set(fresh.Elem())
+
 			return nil // empty success body
 		}
 
 		return err
 	}
+	// A valid value followed by garbage is a malformed response, not a
+	// success: the stream must hold exactly one value.
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("clacks: trailing data in response")
+		}
+
+		return fmt.Errorf("clacks: trailing data in response: %w", err)
+	}
+	reflect.ValueOf(out).Elem().Set(fresh.Elem())
 
 	return nil
 }

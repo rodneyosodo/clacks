@@ -115,12 +115,57 @@ func (s *Store) NextIdx(ctx context.Context, host, tag string) (uint64, error) {
 
 // Append inserts a record; duplicates by id are ignored.
 func (s *Store) Append(ctx context.Context, r *Record) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.AppendInserted(ctx, r)
+
+	return err
+}
+
+// AppendInserted inserts a record and reports whether it was actually
+// stored. INSERT OR IGNORE silently drops a record whose (host, tag, idx)
+// is already taken by a different id — the scan path must notice, because
+// treating a dropped record as synced would lose its changes forever.
+func (s *Store) AppendInserted(ctx context.Context, r *Record) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO records(id, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?)`,
 		r.ID, r.Host, r.Tag, r.Idx, r.Version, r.Timestamp, r.Nonce, r.Data,
 	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
 
-	return err
+	return n > 0, err
+}
+
+// ContiguousStart returns the first index missing from a series: the
+// highest contiguous run starting at 0, plus one. Download resume uses it
+// instead of max+1 so a page that failed while a later page committed
+// (concurrent download workers commit out of order) is re-fetched rather
+// than skipped forever.
+func (s *Store) ContiguousStart(ctx context.Context, host, tag string) (uint64, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT idx FROM records WHERE host=? AND tag=? ORDER BY idx ASC`, host, tag)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var expected uint64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return 0, err
+		}
+		idx, err := toIdx(v)
+		if err != nil || idx != expected {
+			break
+		}
+		expected++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	return expected, nil
 }
 
 // AppendBatch inserts records in a single transaction with one prepared

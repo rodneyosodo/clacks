@@ -85,3 +85,65 @@ func TestRetryable(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusTrailingGarbageFails(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"h1":{"opencode":1}} garbage`))
+	}))
+	defer ts.Close()
+	if _, err := New(ts.URL, "", false).Status(t.Context()); err == nil {
+		t.Fatal("trailing garbage after a valid JSON value must fail")
+	}
+}
+
+func TestStatusRetryDropsPartialEntries(t *testing.T) {
+	shrinkBackoff(t)
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			// Truncated body: declare more than we write so the client
+			// sees an unexpected EOF mid-decode, after h1 was read.
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write([]byte(`{"h1":{"opencode":3},"h2":`))
+
+			return
+		}
+		_, _ = w.Write([]byte(`{"h2":{"opencode":1}}`))
+	}))
+	defer ts.Close()
+	st, err := New(ts.URL, "", false).Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st) != 1 {
+		t.Fatalf("stale partial entries survived retry: %+v", st)
+	}
+	if _, ok := st["h1"]; ok {
+		t.Fatalf("h1 from the truncated attempt leaked into the retry result: %+v", st)
+	}
+}
+
+func TestUploadRetriesTruncatedBody(t *testing.T) {
+	shrinkBackoff(t)
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write([]byte(`{}`))
+
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer ts.Close()
+	c := New(ts.URL, "", false)
+	recs := []*record.Record{{ID: "r1", Host: "h", Tag: "opencode", Idx: 0, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}}
+	if err := c.Upload(t.Context(), recs); err != nil {
+		t.Fatalf("truncated success body must be a retryable error, not silent success: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("handler called %d times, want 2 (one truncated attempt + retry)", got)
+	}
+}
