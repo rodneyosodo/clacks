@@ -3,6 +3,7 @@ package record
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -166,6 +167,52 @@ func (s *Store) ContiguousStart(ctx context.Context, host, tag string) (uint64, 
 	}
 
 	return expected, nil
+}
+
+// ErrRecordConflict reports that a record's (host, tag, idx) is already
+// taken by a different record, so AppendWithRowVersions stored nothing.
+var ErrRecordConflict = errors.New("clacks: record index already taken")
+
+// AppendWithRowVersions inserts a record and its row-version updates in one
+// transaction. The scan path needs both or neither: committing the record
+// alone and then failing to record its row versions would make the next
+// scan re-emit the same changes as duplicate records.
+func (s *Store) AppendWithRowVersions(ctx context.Context, r *Record, entries []RowVersionEntry) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO records(id, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?)`,
+		r.ID, r.Host, r.Tag, r.Idx, r.Version, r.Timestamp, r.Nonce, r.Data,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrRecordConflict
+	}
+	if len(entries) > 0 {
+		stmt, err := tx.PrepareContext(ctx,
+			`INSERT INTO row_versions(table_name, pk, time_updated) VALUES(?,?,?)
+			 ON CONFLICT(table_name, pk) DO UPDATE SET time_updated=MAX(time_updated, excluded.time_updated)`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stmt.Close() }()
+		for _, e := range entries {
+			if _, err := stmt.ExecContext(ctx, e.Table, e.PK, e.TimeUpdated); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
 }
 
 // AppendBatch inserts records in a single transaction with one prepared

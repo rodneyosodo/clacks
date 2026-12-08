@@ -1,9 +1,11 @@
 package client
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -189,5 +191,30 @@ func TestUploadRetriesLongTruncatedBody(t *testing.T) {
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("handler called %d times, want 2", got)
+	}
+}
+
+func TestDownloadRangeFiltersToClaimedInterval(t *testing.T) {
+	// Simulates an older server that ignores `end` and returns an
+	// unbounded page: the client must still honour its claimed interval.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		var body strings.Builder
+		body.WriteString("[")
+		for i := range 6 {
+			if i > 0 {
+				body.WriteString(",")
+			}
+			fmt.Fprintf(&body, `{"id":"r%d","host":"h","tag":"opencode","idx":%d,"timestamp":1,"nonce":"bg==","data":"ZA=="}`, i, i)
+		}
+		body.WriteString("]")
+		_, _ = w.Write([]byte(body.String()))
+	}))
+	defer ts.Close()
+	recs, err := New(ts.URL, "", false).DownloadRange(t.Context(), "h", "opencode", 2, 4, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 || recs[0].Idx != 2 || recs[1].Idx != 3 {
+		t.Fatalf("filtered page = %+v, want idx [2 3]", recs)
 	}
 }

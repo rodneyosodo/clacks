@@ -1,15 +1,18 @@
 package sync
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/rodneyosodo/clacks/internal/client"
 	"github.com/rodneyosodo/clacks/internal/crypto"
 	"github.com/rodneyosodo/clacks/internal/record"
 	"github.com/rodneyosodo/clacks/internal/server"
+	"github.com/rodneyosodo/clacks/internal/source"
 )
 
 // newTransferServer starts one in-process sync server and registers a user.
@@ -275,5 +278,76 @@ func TestSyncFillsGapWhenMaximaEqual(t *testing.T) {
 	}
 	if got, err := b.Store.ContiguousStart(ctx, "host-a", "opencode"); err != nil || got != 5 {
 		t.Fatalf("gap not filled: contiguous start = %d, %v; want 5", got, err)
+	}
+}
+
+// recordingSource is a fake source.Source that records applied change PKs.
+type recordingSource struct{ applied []string }
+
+func (r *recordingSource) Tag() string { return "opencode" }
+
+func (r *recordingSource) Scan(context.Context, map[string]int64) ([]record.Change, error) {
+	return nil, nil
+}
+
+func (r *recordingSource) Apply(_ context.Context, changes []record.Change) error {
+	for _, ch := range changes {
+		r.applied = append(r.applied, ch.PK)
+	}
+
+	return nil
+}
+
+func containsPK(list []string, pk string) bool { return slices.Contains(list, pk) }
+
+// TestApplyCursorStopsAtGapAndReplaysLegacyHole covers two cursor rules:
+// the applied cursor must stop at the first missing index even though
+// later records in the same call still apply, and a record downloaded
+// into a hole below an old (legacy) cursor must still be applied via the
+// replay marker download leaves behind.
+func TestApplyCursorStopsAtGapAndReplaysLegacyHole(t *testing.T) {
+	url, tok := newTransferServer(t)
+	a := newSession(t, url, tok, "host-a")
+	seedRecords(t, a, 5)
+	ctx := t.Context()
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal("a sync:", err)
+	}
+	b := newSession(t, url, tok, "host-b")
+	b.Key = a.Key // same sync key, so b can decrypt a's records in apply
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b download sync:", err)
+	}
+	// Punch a hole at idx 2 (records 0,1,3,4 remain, no cursor yet).
+	if _, err := b.Store.DB().ExecContext(ctx, `DELETE FROM records WHERE host='host-a' AND idx=2`); err != nil {
+		t.Fatal(err)
+	}
+	src := &recordingSource{}
+	if err := b.applySource(ctx, src); err != nil {
+		t.Fatal("apply with gap:", err)
+	}
+	if !containsPK(src.applied, "ses_3") {
+		t.Fatalf("records after the gap should still apply, got %v", src.applied)
+	}
+	cursor, err := b.Store.AppliedCursor(ctx, "host-a", "opencode")
+	if err != nil || cursor != 1 {
+		t.Fatalf("cursor after gap = %d, %v; want 1 (stopped at the gap)", cursor, err)
+	}
+	// Simulate a legacy cursor that jumped the hole (4), then sync: the
+	// hole fills via fillGap and the marker must replay ses_2.
+	if err := b.Store.SetAppliedCursor(ctx, "host-a", "opencode", 4); err != nil {
+		t.Fatal(err)
+	}
+	src.applied = nil
+	b.Sources = []source.Source{src}
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b legacy-hole sync:", err)
+	}
+	if !containsPK(src.applied, "ses_2") {
+		t.Fatalf("downloaded hole record was not applied, got %v", src.applied)
+	}
+	cursor, err = b.Store.AppliedCursor(ctx, "host-a", "opencode")
+	if err != nil || cursor != 4 {
+		t.Fatalf("cursor after replay = %d, %v; want 4", cursor, err)
 	}
 }

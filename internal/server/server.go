@@ -29,6 +29,7 @@ func New(store *Store) *Server {
 	s.mux.HandleFunc("GET /api/v0/record", s.withAuth(s.handleStatus))
 	s.mux.HandleFunc("POST /api/v0/record", s.withAuth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/v0/record/next", s.withAuth(s.handleNext))
+	s.mux.HandleFunc("GET /api/v0/record/nextidx", s.withAuth(s.handleNextIndex))
 	s.mux.HandleFunc("GET /api/v0/me", s.withAuth(s.handleMe))
 	s.mux.HandleFunc("POST /api/v0/password", s.withAuth(s.handleChangePassword))
 	s.mux.HandleFunc("POST /api/v0/logout", s.withAuth(s.handleLogout))
@@ -317,6 +318,45 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, out)
+}
+
+// handleNextIndex returns the smallest idx >= from for a series, or
+// {"idx":null} when there is none. Download workers use it to jump over
+// long empty ranges in sparse series instead of probing every page.
+func (s *Server) handleNextIndex(w http.ResponseWriter, r *http.Request) {
+	user := s.username(r)
+	q := r.URL.Query()
+	host, tag := q.Get("host"), q.Get("tag")
+	if host == "" || tag == "" {
+		writeErr(w, 400, "host and tag required")
+
+		return
+	}
+	from := uint64(0)
+	if v := q.Get("from"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeErr(w, 400, "bad from")
+
+			return
+		}
+		from = n
+	}
+	var v sql.NullInt64
+	err := s.store.db.QueryRowContext(r.Context(),
+		`SELECT MIN(idx) FROM records WHERE owner=? AND host=? AND tag=? AND idx>=?`,
+		user, host, tag, from).Scan(&v)
+	if err != nil {
+		writeErr(w, 500, "db error")
+
+		return
+	}
+	if !v.Valid || v.Int64 < 0 {
+		writeJSON(w, 200, map[string]any{"idx": nil})
+
+		return
+	}
+	writeJSON(w, 200, map[string]any{"idx": uint64(v.Int64)})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {

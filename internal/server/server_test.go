@@ -145,3 +145,37 @@ func TestNextEndBound(t *testing.T) {
 		t.Fatalf("end <= start: got %d, want 400", rec.Code)
 	}
 }
+
+func TestNextIndex(t *testing.T) {
+	srv := testServer(t)
+	tok := register(t, srv)
+	recs := []*record.Record{
+		{ID: "r5", Host: "h", Tag: "opencode", Idx: 5, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")},
+		{ID: "r5000", Host: "h", Tag: "opencode", Idx: 5000, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")},
+	}
+	if rec := doReq(t, srv, "POST", "/api/v0/record", recs, tok); rec.Code != 200 {
+		t.Fatalf("upload %d: %s", rec.Code, rec.Body.String())
+	}
+	get := func(path string) map[string]any {
+		rec := doReq(t, srv, "GET", path, nil, tok)
+		if rec.Code != 200 {
+			t.Fatalf("nextidx %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+
+		return out
+	}
+	if got := get("/api/v0/record/nextidx?host=h&tag=opencode&from=0")["idx"]; got != float64(5) {
+		t.Fatalf("from=0 idx=%v, want 5", got)
+	}
+	if got := get("/api/v0/record/nextidx?host=h&tag=opencode&from=6")["idx"]; got != float64(5000) {
+		t.Fatalf("from=6 idx=%v, want 5000", got)
+	}
+	if got := get("/api/v0/record/nextidx?host=h&tag=opencode&from=5001")["idx"]; got != nil {
+		t.Fatalf("from=5001 idx=%v, want null", got)
+	}
+	if rec := doReq(t, srv, "GET", "/api/v0/record/nextidx?host=h", nil, tok); rec.Code != 400 {
+		t.Fatalf("missing tag: got %d, want 400", rec.Code)
+	}
+}

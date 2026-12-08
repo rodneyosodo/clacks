@@ -267,3 +267,30 @@ func TestContiguousStart(t *testing.T) {
 		t.Fatalf("gap at 2: got %d, want 2", got)
 	}
 }
+
+func TestAppendWithRowVersionsAtomicOnConflict(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir()+"/c.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rec := &Record{ID: "r1", Host: "h1", Tag: "opencode", Idx: 0, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}
+	entries := []RowVersionEntry{{Table: "session", PK: "s1", TimeUpdated: 42}}
+	if err := s.AppendWithRowVersions(ctx, rec, entries); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := s.RowVersion(ctx, "session", "s1"); v != 42 {
+		t.Fatalf("row version = %d, want 42", v)
+	}
+	// A conflicting record (same idx, different id) must store neither the
+	// record nor its row versions.
+	other := &Record{ID: "r2", Host: "h1", Tag: "opencode", Idx: 0, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}
+	err = s.AppendWithRowVersions(ctx, other, []RowVersionEntry{{Table: "session", PK: "s2", TimeUpdated: 7}})
+	if err == nil {
+		t.Fatal("expected conflict error")
+	}
+	if v, _ := s.RowVersion(ctx, "session", "s2"); v != 0 {
+		t.Fatalf("conflicting batch leaked row version s2=%d", v)
+	}
+}

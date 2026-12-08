@@ -2,8 +2,10 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -124,6 +126,12 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 		return err
 	}
 	for _, batch := range batches {
+		// Echo suppression entries, committed atomically with the record
+		// below: scanned rows are "already synced" only once both land.
+		entries := make([]record.RowVersionEntry, len(batch.Changes))
+		for i, ch := range batch.Changes {
+			entries[i] = record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated}
+		}
 		// Insert with conflict detection: a concurrent scan (another
 		// process on the same store, or a second Sync in this process)
 		// may have taken `next` after our NextIdx lookup. INSERT OR
@@ -144,12 +152,14 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 				Version: s.Version, Timestamp: record.NowMicros(),
 				Nonce: nonce, Data: data,
 			}
-			inserted, err = s.Store.AppendInserted(ctx, rec)
-			if err != nil {
-				return err
-			}
-			if inserted {
+			err = s.Store.AppendWithRowVersions(ctx, rec, entries)
+			if err == nil {
+				inserted = true
+
 				break
+			}
+			if !errors.Is(err, record.ErrRecordConflict) {
+				return err
 			}
 			next, err = s.Store.NextIdx(ctx, s.HostID, src.Tag())
 			if err != nil {
@@ -160,15 +170,6 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 			return fmt.Errorf("scan %s: could not allocate a record index after repeated conflicts", src.Tag())
 		}
 		next++
-		// Echo suppression: scanned rows are "already synced". One
-		// transaction per batch instead of one autocommit per change.
-		entries := make([]record.RowVersionEntry, len(batch.Changes))
-		for i, ch := range batch.Changes {
-			entries[i] = record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated}
-		}
-		if err := s.Store.SetRowVersions(ctx, entries); err != nil {
-			return err
-		}
 	}
 
 	return nil
@@ -177,6 +178,11 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 func aadFor(id, host, tag string, idx uint64) []byte {
 	return crypto.AAD(id, host, tag, idx)
 }
+
+// replayKey is the meta key remembering "replay apply from this idx" for a
+// series whose applied cursor once jumped over a missing record (set by
+// download when it fills a hole at or below the cursor).
+func replayKey(host, tag string) string { return "apply_replay\x00" + host + "\x00" + tag }
 
 // pageSize is how many records a store query fetches at once. 1000 is the
 // maximum the server accepts for a download page, and it keeps a 3000-record
@@ -354,6 +360,16 @@ func (s *Session) download(ctx context.Context, host, tag string, remoteMax uint
 	if start > remoteMax {
 		return nil
 	}
+	// Legacy-hole marker: if the applied cursor already sits beyond the
+	// first missing index, an older sync must have advanced it past a
+	// record that was missing at apply time. Remember where to replay
+	// from so applySource revisits the (now downloading) record instead
+	// of starting above the cursor forever.
+	if cursor, err := s.Store.AppliedCursor(ctx, host, tag); err == nil && cursor >= 0 && start <= uint64(cursor) {
+		if err := s.Store.MetaSet(ctx, replayKey(host, tag), strconv.FormatUint(start, 10)); err != nil {
+			return err
+		}
+	}
 	var next atomic.Uint64
 	next.Store(start)
 
@@ -380,12 +396,14 @@ func (s *Session) download(ctx context.Context, host, tag string, remoteMax uint
 			return 0, false, err
 		}
 		if len(recs) == 0 {
-			// Range is empty (sparse tail); nothing more to claim there.
-			if next.Load() > remoteMax && from+pageSize > remoteMax {
-				return 0, false, nil
+			// Empty range (sparse series): jump to the next populated
+			// remote index instead of probing every page.
+			more, err := s.jumpPastEmpty(ctx, host, tag, from, remoteMax, &next)
+			if err != nil {
+				return 0, false, err
 			}
 
-			return 0, from+pageSize <= remoteMax, nil
+			return 0, more, nil
 		}
 		if err := s.Store.AppendBatch(ctx, recs); err != nil {
 			return 0, false, err
@@ -417,8 +435,28 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 		if cursor >= 0 {
 			start = uint64(cursor) + 1
 		}
+		// Replay marker (see download): an earlier sync advanced the
+		// cursor past a since-filled hole; start below the cursor so the
+		// filled record is applied this time.
+		markerKey := replayKey(host, src.Tag())
+		hasReplay := false
+		if marker, err := s.Store.MetaGet(ctx, markerKey); err != nil {
+			return err
+		} else if marker != "" {
+			if from, err := strconv.ParseUint(marker, 10, 64); err == nil && from < start {
+				start = from
+				hasReplay = true
+			}
+		}
 		maxIdx, _ := status.MaxIdx(host, src.Tag())
 		batchStart := start
+		// blocked latches at the first gap/deferred record across ALL
+		// batches of this call: later records still apply (idempotent
+		// replay), but the cursor must never move past the earliest
+		// unapplied index or that record would be skipped forever.
+		blocked := false
+		haveAdvance := false
+		var lastAdvanceTo uint64
 		for batchStart <= maxIdx {
 			recs, err := s.Store.List(ctx, host, src.Tag(), batchStart, 100)
 			if err != nil {
@@ -427,39 +465,8 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			if len(recs) == 0 {
 				break
 			}
-			// Decode per record so the applied cursor can stop at the
-			// first record the source deferred (see below).
-			recChanges := make([][]record.Change, len(recs))
-			var changes []record.Change
-			for i, r := range recs {
-				aad := aadFor(r.ID, r.Host, r.Tag, r.Idx)
-				ch, err := record.DecodePayload(s.Key, aad, r.Nonce, r.Data)
-				if err != nil {
-					return fmt.Errorf("decrypt %s/%d: %w (wrong key? run `clacks key` on the other machine)", host, r.Idx, err)
-				}
-				recChanges[i] = ch
-				changes = append(changes, ch...)
-			}
-			if len(changes) > 0 {
-				slog.Info("applying remote changes", slog.String("tag", src.Tag()), slog.Int("changes", len(changes)))
-				if err := src.Apply(ctx, changes); err != nil {
-					return err
-				}
-				logSourceWarnings(src)
-			}
-			deferred := deferredSkipKeys(src)
-			// Echo suppression for applied rows; deferred rows keep no
-			// row version so they are not mistaken for synced. One
-			// transaction for the whole batch instead of one autocommit
-			// per change.
-			entries := make([]record.RowVersionEntry, 0, len(changes))
-			for _, ch := range changes {
-				if deferred[record.VersionKey(ch.Table, ch.PK)] {
-					continue
-				}
-				entries = append(entries, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
-			}
-			if err := s.Store.SetRowVersions(ctx, entries); err != nil {
+			recChanges, deferred, err := s.applyRecords(ctx, src, host, recs)
+			if err != nil {
 				return err
 			}
 			// Advance the cursor only over records the source fully
@@ -470,6 +477,7 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			// records replay once the source can hold them. Only the
 			// final watermark matters, so write it once per batch
 			// instead of once per record.
+			wasBlocked := blocked
 			var advanceTo uint64
 			advance := false
 			// Stop at the first index gap too: advancing past a missing
@@ -478,22 +486,112 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			expected := batchStart
 			for i, r := range recs {
 				if r.Idx != expected || hasAnyKey(recChanges[i], deferred) {
+					blocked = true
+
 					break
 				}
 				advanceTo, advance = r.Idx, true
 				expected++
 			}
-			if advance {
+			if advance && !wasBlocked {
 				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), advanceTo); err != nil {
 					return err
 				}
+				lastAdvanceTo, haveAdvance = advanceTo, true
 			}
 			batchStart = recs[len(recs)-1].Idx + 1
+		}
+		// Replay complete once the cursor has re-advanced contiguously
+		// to (or past) its previous watermark without hitting a block.
+		if hasReplay && !blocked && haveAdvance && (cursor < 0 || lastAdvanceTo >= uint64(cursor)) {
+			if err := s.Store.MetaSet(ctx, markerKey, ""); err != nil {
+				return err
+			}
 		}
 		_ = ctx
 	}
 
 	return nil
+}
+
+// applyRecords decodes one batch, applies it to the source, and records
+// echo-suppression row versions. It returns the per-record changes and the
+// deferred-skip keys so the caller can advance the applied cursor only
+// over fully-applied contiguous records.
+func (s *Session) applyRecords(ctx context.Context, src source.Source, host string, recs []*record.Record) ([][]record.Change, map[string]bool, error) {
+	// Decode per record so the applied cursor can stop at the first
+	// record the source deferred (see applySource).
+	recChanges := make([][]record.Change, len(recs))
+	var changes []record.Change
+	for i, r := range recs {
+		aad := aadFor(r.ID, r.Host, r.Tag, r.Idx)
+		ch, err := record.DecodePayload(s.Key, aad, r.Nonce, r.Data)
+		if err != nil {
+			return nil, nil, fmt.Errorf("decrypt %s/%d: %w (wrong key? run `clacks key` on the other machine)", host, r.Idx, err)
+		}
+		recChanges[i] = ch
+		changes = append(changes, ch...)
+	}
+	if len(changes) > 0 {
+		slog.Info("applying remote changes", slog.String("tag", src.Tag()), slog.Int("changes", len(changes)))
+		if err := src.Apply(ctx, changes); err != nil {
+			return nil, nil, err
+		}
+		logSourceWarnings(src)
+	}
+	deferred := deferredSkipKeys(src)
+	// Echo suppression for applied rows; deferred rows keep no row
+	// version so they are not mistaken for synced. One transaction for
+	// the whole batch instead of one autocommit per change.
+	entries := make([]record.RowVersionEntry, 0, len(changes))
+	for _, ch := range changes {
+		if deferred[record.VersionKey(ch.Table, ch.PK)] {
+			continue
+		}
+		entries = append(entries, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
+	}
+	if err := s.Store.SetRowVersions(ctx, entries); err != nil {
+		return nil, nil, err
+	}
+
+	return recChanges, deferred, nil
+}
+
+// jumpPastEmpty handles an empty download range in a sparse series: it
+// advances the shared claim counter to the next populated remote index
+// (when the server reports one) and reports whether more ranges remain.
+func (s *Session) jumpPastEmpty(ctx context.Context, host, tag string, from, remoteMax uint64, next *atomic.Uint64) (bool, error) {
+	nidx, ok, err := s.Client.NextIndex(ctx, host, tag, from)
+	if err != nil {
+		return false, err
+	}
+	if ok && nidx > from {
+		if nidx > remoteMax {
+			for {
+				cur := next.Load()
+				if cur > remoteMax || next.CompareAndSwap(cur, remoteMax+1) {
+					break
+				}
+			}
+
+			return false, nil
+		}
+		for {
+			cur := next.Load()
+			if cur >= nidx || next.CompareAndSwap(cur, nidx) {
+				break
+			}
+		}
+
+		return true, nil
+	}
+	// No jump available (older server, or answer raced): fall back to
+	// claiming the next page-sized range.
+	if next.Load() > remoteMax && from+pageSize > remoteMax {
+		return false, nil
+	}
+
+	return from+pageSize <= remoteMax, nil
 }
 
 // sourceWarnings is implemented by sources that collect operator-visible

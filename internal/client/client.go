@@ -108,8 +108,47 @@ func (c *Client) DownloadRange(ctx context.Context, host, tag string, start, end
 	q.Set("count", strconv.Itoa(count))
 	var out []*record.Record
 	err := c.doIdempotent(ctx, "GET", "/api/v0/record/next?"+q.Encode(), nil, &out)
+	if err == nil && end != 0 {
+		// Filter to the claimed interval client-side too: an older server
+		// ignores `end` and returns an unbounded page that would overlap
+		// neighbouring workers' ranges.
+		filtered := out[:0]
+		for _, r := range out {
+			if r.Idx >= start && r.Idx < end {
+				filtered = append(filtered, r)
+			}
+		}
+		out = filtered
+	}
 
 	return out, err
+}
+
+// NextIndex returns the smallest remote idx >= from for a series, if the
+// server supports it and one exists. It lets download workers jump over
+// long empty (sparse) ranges instead of probing every page. An older
+// server without the endpoint answers 404, reported as not-ok.
+func (c *Client) NextIndex(ctx context.Context, host, tag string, from uint64) (uint64, bool, error) {
+	q := url.Values{}
+	q.Set("host", host)
+	q.Set("tag", tag)
+	q.Set("from", strconv.FormatUint(from, 10))
+	var out struct {
+		Idx *uint64 `json:"idx"`
+	}
+	err := c.doIdempotent(ctx, "GET", "/api/v0/record/nextidx?"+q.Encode(), nil, &out)
+	if err != nil {
+		if he, ok := errors.AsType[*httpError](err); ok && he.code == http.StatusNotFound {
+			return 0, false, nil
+		}
+
+		return 0, false, err
+	}
+	if out.Idx == nil {
+		return 0, false, nil
+	}
+
+	return *out.Idx, true, nil
 }
 
 // Me returns the authenticated username.
