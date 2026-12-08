@@ -31,14 +31,37 @@ import (
 var compatVersionRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
 
 // compatEnv builds the isolated environment for one machine home.
+// Inherited HOME/XDG_* entries are dropped first: appending replacements
+// would leave duplicate keys in the child's environment, and runtimes
+// that read the first match (rather than the last) would then leak into
+// the real user directories.
 func compatEnv(home, xdgData, xdgCache, xdgConfig, xdgState string) []string {
-	return append(os.Environ(),
-		"HOME="+home,
-		"XDG_DATA_HOME="+xdgData,
-		"XDG_CACHE_HOME="+xdgCache,
-		"XDG_CONFIG_HOME="+xdgConfig,
-		"XDG_STATE_HOME="+xdgState,
-	)
+	overrides := map[string]string{
+		"HOME":                home,
+		"XDG_DATA_HOME":       xdgData,
+		"XDG_CACHE_HOME":      xdgCache,
+		"XDG_CONFIG_HOME":     xdgConfig,
+		"XDG_STATE_HOME":      xdgState,
+		"OPENCODE_DB":         "",
+		"OPENCODE_CONFIG":     "",
+		"OPENCODE_CONFIG_DIR": "",
+		"OPENCODE_LOG_LEVEL":  "",
+	}
+	env := []string{}
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if _, replaced := overrides[key]; replaced {
+			continue
+		}
+		env = append(env, kv)
+	}
+	for key, val := range overrides {
+		if val != "" {
+			env = append(env, key+"="+val)
+		}
+	}
+
+	return env
 }
 
 // runOpencode runs the binary with a timeout and fails the test on error.
