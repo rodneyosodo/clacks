@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -139,8 +140,9 @@ func openV2Fixture(t *testing.T) (string, *sql.DB) {
 	return p, db
 }
 
-func seedSessionV2(t *testing.T, db *sql.DB, id string, tu int64) {
+func seedSessionV2(t *testing.T, db *sql.DB, id string) {
 	t.Helper()
+	const tu int64 = 100
 	stmts := []struct {
 		q    string
 		args []any
@@ -164,7 +166,7 @@ func seedSessionV2(t *testing.T, db *sql.DB, id string, tu int64) {
 func TestScanV2(t *testing.T) {
 	p, db := openV2Fixture(t)
 	defer db.Close()
-	seedSessionV2(t, db, "ses_1", 100)
+	seedSessionV2(t, db, "ses_1")
 
 	src := &Source{DBPath: p}
 	changes, err := src.Scan(t.Context(), map[string]int64{})
@@ -204,7 +206,7 @@ func TestScanV2(t *testing.T) {
 func TestScanApplyV2RoundTrip(t *testing.T) {
 	srcPath, srcDB := openV2Fixture(t)
 	defer srcDB.Close()
-	seedSessionV2(t, srcDB, "ses_1", 100)
+	seedSessionV2(t, srcDB, "ses_1")
 
 	src := &Source{DBPath: srcPath}
 	changes, err := src.Scan(t.Context(), map[string]int64{})
@@ -239,7 +241,7 @@ func TestScanApplyV2RoundTrip(t *testing.T) {
 func TestSessionPartUpdateAndTombstone(t *testing.T) {
 	srcPath, srcDB := openV2Fixture(t)
 	defer srcDB.Close()
-	seedSessionV2(t, srcDB, "ses_1", 100)
+	seedSessionV2(t, srcDB, "ses_1")
 	src := &Source{DBPath: srcPath}
 
 	changes, err := src.Scan(t.Context(), map[string]int64{})
@@ -258,11 +260,10 @@ func TestSessionPartUpdateAndTombstone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Touch one part (and its session, which drives the child scan).
+	// Touch one part only: the parent session's time_updated deliberately
+	// does NOT advance, so the scan must not skip the child rows just
+	// because the session row is unchanged.
 	if _, err := srcDB.ExecContext(t.Context(), `UPDATE session_part SET data='{"type":"text","text":"edited"}', time_updated=200 WHERE message_id='amsg_ses_1' AND ordinal=1`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := srcDB.ExecContext(t.Context(), `UPDATE session_v2 SET time_updated=200 WHERE id='ses_1'`); err != nil {
 		t.Fatal(err)
 	}
 	again, err := src.Scan(t.Context(), versions)
@@ -317,7 +318,7 @@ func TestV2WithoutSessionPartTable(t *testing.T) {
 	if _, err := db.ExecContext(t.Context(), `INSERT INTO session_v2(id, project_id, directory, title, version, time_created, time_updated) VALUES('ses_1','proj1','/home/alice/work','hello','v',1,100)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(t.Context(), `INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES('msg_1','ses_1','assistant',0,1,100,'{"content":[{"type":"text","text":"hi"}]}')`); err != nil {
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES('msg_1','ses_1','assistant',0,1,100,'{"content":[{"type":"text","text":"FOLDEDOK"}]}')`); err != nil {
 		t.Fatal(err)
 	}
 	src := &Source{DBPath: p}
@@ -330,6 +331,20 @@ func TestV2WithoutSessionPartTable(t *testing.T) {
 			t.Fatalf("scanned session_part from a database without the table: %+v", ch)
 		}
 	}
+	// The folded message itself must still be emitted, content included —
+	// otherwise an older database would silently lose assistant text.
+	found := false
+	for _, ch := range changes {
+		if ch.Table == "session_message" && ch.PK == "msg_1" {
+			found = true
+			if !strings.Contains(fmt.Sprint(ch.Columns["data"]), "FOLDEDOK") {
+				t.Errorf("folded session_message data = %v, want it to carry the FOLDEDOK text part", ch.Columns["data"])
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("scan emitted no session_message for msg_1: %+v", changes)
+	}
 	part := record.Change{Table: "session_part", PK: "msg_1:0", TimeUpdated: 100, Columns: map[string]any{
 		"message_id": "msg_1", "session_id": "ses_1", "ordinal": int64(0), "type": "text",
 		"time_created": int64(1), "time_updated": int64(100), "data": `{"type":"text"}`,
@@ -339,6 +354,76 @@ func TestV2WithoutSessionPartTable(t *testing.T) {
 	}
 	if len(src.Warns) == 0 {
 		t.Error("expected a warning that session_part was skipped")
+	}
+	// The skipped part is deferred, not dropped: the sync layer holds its
+	// applied cursor so the record replays once this database gains the
+	// session_part table.
+	if got := src.DeferredSkips(); len(got) != 1 || got[0].Table != "session_part" || got[0].PK != "msg_1:0" {
+		t.Errorf("DeferredSkips = %+v, want the single skipped session_part change", got)
+	}
+	// A session_part tombstone gets the same warning path instead of being
+	// discarded silently.
+	src.Warns = nil
+	tomb := record.Change{Table: "session_part", PK: "msg_1:0", Tombstone: true}
+	if err := src.Apply(t.Context(), []record.Change{tomb}); err != nil {
+		t.Fatalf("session_part tombstone on table-less database: %v", err)
+	}
+	if len(src.Warns) == 0 {
+		t.Error("expected a warning that the session_part tombstone was skipped")
+	}
+	if got := src.DeferredSkips(); len(got) != 1 || !got[0].Tombstone {
+		t.Errorf("DeferredSkips after tombstone = %+v, want the tombstone deferred", got)
+	}
+}
+
+func TestPropagateDeletesPart(t *testing.T) {
+	// A session_part deleted while its session remains must propagate as a
+	// tombstone; peers must not keep the deleted part.
+	srcPath, srcDB := openV2Fixture(t)
+	defer srcDB.Close()
+	seedSessionV2(t, srcDB, "ses_1")
+	src := &Source{DBPath: srcPath, PropagateDeletes: true}
+	changes, err := src.Scan(t.Context(), map[string]int64{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := map[string]int64{}
+	for _, ch := range changes {
+		versions[record.VersionKey(ch.Table, ch.PK)] = ch.TimeUpdated
+	}
+	dstPath, dstDB := openV2Fixture(t)
+	defer dstDB.Close()
+	dst := &Source{DBPath: dstPath}
+	if err := dst.Apply(t.Context(), changes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcDB.ExecContext(t.Context(), `DELETE FROM session_part WHERE message_id='amsg_ses_1' AND ordinal=1`); err != nil {
+		t.Fatal(err)
+	}
+	tombs, err := src.Scan(t.Context(), versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ch := range tombs {
+		if ch.Tombstone && ch.Table == "session_part" && ch.PK == "amsg_ses_1:1" {
+			found = true
+		}
+		if ch.Tombstone && ch.Table == "session_v2" {
+			t.Errorf("unexpected session tombstone: %+v", ch)
+		}
+	}
+	if !found {
+		t.Fatalf("no session_part tombstone emitted: %+v", tombs)
+	}
+	if err := dst.Apply(t.Context(), tombs); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(t, dstDB, `SELECT COUNT(*) FROM session_part WHERE session_id='ses_1'`); got != 1 {
+		t.Fatalf("session_part rows after delete propagation = %d, want 1", got)
+	}
+	if got := countRows(t, dstDB, `SELECT COUNT(*) FROM session_message WHERE session_id='ses_1'`); got != 2 {
+		t.Fatalf("session_message rows = %d, want 2 (parent session untouched)", got)
 	}
 }
 
@@ -370,7 +455,7 @@ func TestMixedVersionApplySkipsForeignTables(t *testing.T) {
 	// session, so assert it is unchanged rather than empty.
 	before := countRows(t, v1DB, `SELECT COUNT(*) FROM session`)
 	v2Src2 := &Source{DBPath: v2Path}
-	seedSessionV2(t, v2DB, "ses_9", 100)
+	seedSessionV2(t, v2DB, "ses_9")
 	v2Changes, err := v2Src2.Scan(t.Context(), map[string]int64{})
 	if err != nil {
 		t.Fatal(err)
