@@ -761,6 +761,12 @@ func TestParseLeadingIntWhitespace(t *testing.T) {
 		"   ":    0,
 		"abc":    0,
 		"007":    7,
+		// Range edges and overflow (overflow returns 0, never wraps).
+		"9223372036854775807":    maxInt64,
+		"-9223372036854775808":   minInt64,
+		"9223372036854775808":    0,
+		"-9223372036854775809":   0,
+		"9999999999999999999999": 0,
 	}
 	for in, want := range cases {
 		if got := parseLeadingInt(in); got != want {
