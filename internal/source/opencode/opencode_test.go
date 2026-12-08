@@ -148,6 +148,11 @@ func seedSessionV2(t *testing.T, db *sql.DB, id string, tu int64) {
 		{`INSERT OR IGNORE INTO project(id, worktree, time_created, time_updated) VALUES('proj1','/home/alice/work',1,1)`, nil},
 		{`INSERT INTO session_v2(id, project_id, directory, title, version, time_created, time_updated) VALUES(?,'proj1','/home/alice/work','hello','v',1,?)`, []any{id, tu}},
 		{`INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES(?,?,'user',0,1,?,'{}')`, []any{"msg_" + id, id, tu}},
+		// Assistant parts live in session_part since opencode 2.4.0; the
+		// message row itself carries an empty content list.
+		{`INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES(?,?,'assistant',1,1,?,'{"content":[]}')`, []any{"amsg_" + id, id, tu}},
+		{`INSERT INTO session_part(message_id, session_id, ordinal, type, time_created, time_updated, data) VALUES(?, ?,0,'tool',1,?,'{"type":"tool"}')`, []any{"amsg_" + id, id, tu}},
+		{`INSERT INTO session_part(message_id, session_id, ordinal, type, time_created, time_updated, data) VALUES(?, ?,1,'text',1,?,'{"type":"text","text":"hi"}')`, []any{"amsg_" + id, id, tu}},
 	}
 	for _, s := range stmts {
 		if _, err := db.ExecContext(t.Context(), s.q, s.args...); err != nil {
@@ -173,14 +178,26 @@ func TestScanV2(t *testing.T) {
 			t.Fatalf("change with empty pk: %+v", c)
 		}
 	}
-	// v2 syncs project, session_v2 and session_message; there is no part or todo.
-	for _, want := range []string{"project", "session_v2", "session_message"} {
+	// v2 syncs project, session_v2, session_message and session_part; there is no v1 part or todo.
+	for _, want := range []string{"project", "session_v2", "session_message", "session_part"} {
 		if !got[want] {
 			t.Errorf("missing change for table %q; got %v", want, got)
 		}
 	}
 	if got["session"] || got["part"] || got["todo"] {
 		t.Errorf("v1-only tables scanned: %v", got)
+	}
+	// session_part rows carry the composite (message_id, ordinal) key.
+	pks := map[string]bool{}
+	for _, c := range changes {
+		if c.Table == "session_part" {
+			pks[c.PK] = true
+		}
+	}
+	for _, want := range []string{"amsg_ses_1:0", "amsg_ses_1:1"} {
+		if !pks[want] {
+			t.Errorf("missing session_part pk %q; got %v", want, pks)
+		}
 	}
 }
 
@@ -204,8 +221,124 @@ func TestScanApplyV2RoundTrip(t *testing.T) {
 	if got := countRows(t, dstDB, `SELECT COUNT(*) FROM session_v2 WHERE id='ses_1'`); got != 1 {
 		t.Fatalf("session_v2 rows = %d, want 1", got)
 	}
-	if got := countRows(t, dstDB, `SELECT COUNT(*) FROM session_message WHERE session_id='ses_1'`); got != 1 {
-		t.Fatalf("session_message rows = %d, want 1", got)
+	if got := countRows(t, dstDB, `SELECT COUNT(*) FROM session_message WHERE session_id='ses_1'`); got != 2 {
+		t.Fatalf("session_message rows = %d, want 2", got)
+	}
+	if got := countRows(t, dstDB, `SELECT COUNT(*) FROM session_part WHERE session_id='ses_1'`); got != 2 {
+		t.Fatalf("session_part rows = %d, want 2", got)
+	}
+	var data string
+	if err := dstDB.QueryRowContext(t.Context(), `SELECT data FROM session_part WHERE message_id='amsg_ses_1' AND ordinal=1`).Scan(&data); err != nil {
+		t.Fatal(err)
+	}
+	if data != `{"type":"text","text":"hi"}` {
+		t.Fatalf("session_part data = %q", data)
+	}
+}
+
+func TestSessionPartUpdateAndTombstone(t *testing.T) {
+	srcPath, srcDB := openV2Fixture(t)
+	defer srcDB.Close()
+	seedSessionV2(t, srcDB, "ses_1", 100)
+	src := &Source{DBPath: srcPath}
+
+	changes, err := src.Scan(t.Context(), map[string]int64{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := map[string]int64{}
+	for _, ch := range changes {
+		versions[record.VersionKey(ch.Table, ch.PK)] = ch.TimeUpdated
+	}
+
+	dstPath, dstDB := openV2Fixture(t)
+	defer dstDB.Close()
+	dst := &Source{DBPath: dstPath}
+	if err := dst.Apply(t.Context(), changes); err != nil {
+		t.Fatal(err)
+	}
+
+	// Touch one part (and its session, which drives the child scan).
+	if _, err := srcDB.ExecContext(t.Context(), `UPDATE session_part SET data='{"type":"text","text":"edited"}', time_updated=200 WHERE message_id='amsg_ses_1' AND ordinal=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcDB.ExecContext(t.Context(), `UPDATE session_v2 SET time_updated=200 WHERE id='ses_1'`); err != nil {
+		t.Fatal(err)
+	}
+	again, err := src.Scan(t.Context(), versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var partChanges []record.Change
+	for _, ch := range again {
+		if ch.Table == "session_part" {
+			partChanges = append(partChanges, ch)
+		}
+	}
+	if len(partChanges) != 1 || partChanges[0].PK != "amsg_ses_1:1" {
+		t.Fatalf("want only the edited part to re-emit, got %+v", again)
+	}
+	if err := dst.Apply(t.Context(), again); err != nil {
+		t.Fatal(err)
+	}
+	var data string
+	if err := dstDB.QueryRowContext(t.Context(), `SELECT data FROM session_part WHERE message_id='amsg_ses_1' AND ordinal=1`).Scan(&data); err != nil {
+		t.Fatal(err)
+	}
+	if data != `{"type":"text","text":"edited"}` {
+		t.Fatalf("edited part data = %q", data)
+	}
+
+	// A session_part tombstone deletes only that (message, ordinal) row.
+	tomb := []record.Change{{Table: "session_part", PK: "amsg_ses_1:0", Tombstone: true}}
+	if err := dst.Apply(t.Context(), tomb); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(t, dstDB, `SELECT COUNT(*) FROM session_part WHERE session_id='ses_1'`); got != 1 {
+		t.Fatalf("session_part rows after tombstone = %d, want 1", got)
+	}
+	if got := countRows(t, dstDB, `SELECT COUNT(*) FROM session_part WHERE message_id='amsg_ses_1' AND ordinal=1`); got != 1 {
+		t.Fatalf("surviving part rows = %d, want 1", got)
+	}
+}
+
+func TestV2WithoutSessionPartTable(t *testing.T) {
+	// An older 2.x database has no session_part table yet: scan must still
+	// work (folded parts ride along in session_message.data), and part
+	// records arriving from a newer machine must be skipped, not fatal.
+	p, db := openV2Fixture(t)
+	defer db.Close()
+	if _, err := db.ExecContext(t.Context(), `DROP TABLE session_part`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO project(id, worktree, time_created, time_updated) VALUES('proj1','/home/alice/work',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO session_v2(id, project_id, directory, title, version, time_created, time_updated) VALUES('ses_1','proj1','/home/alice/work','hello','v',1,100)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES('msg_1','ses_1','assistant',0,1,100,'{"content":[{"type":"text","text":"hi"}]}')`); err != nil {
+		t.Fatal(err)
+	}
+	src := &Source{DBPath: p}
+	changes, err := src.Scan(t.Context(), map[string]int64{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range changes {
+		if ch.Table == "session_part" {
+			t.Fatalf("scanned session_part from a database without the table: %+v", ch)
+		}
+	}
+	part := record.Change{Table: "session_part", PK: "msg_1:0", TimeUpdated: 100, Columns: map[string]any{
+		"message_id": "msg_1", "session_id": "ses_1", "ordinal": int64(0), "type": "text",
+		"time_created": int64(1), "time_updated": int64(100), "data": `{"type":"text"}`,
+	}}
+	if err := src.Apply(t.Context(), []record.Change{part}); err != nil {
+		t.Fatalf("apply to database without session_part should skip, got: %v", err)
+	}
+	if len(src.Warns) == 0 {
+		t.Error("expected a warning that session_part was skipped")
 	}
 }
 

@@ -58,8 +58,10 @@ CREATE INDEX IF NOT EXISTS todo_session_idx ON todo(session_id);
 `
 
 // SchemaV2 mirrors the opencode 2.x tables clacks syncs. v2 renamed `session`
-// to `session_v2`, folded part rows into the message's `data` JSON, and dropped
-// `todo` entirely, so the synced set is project + session_v2 + session_message.
+// to `session_v2` and dropped `todo` entirely. Since 2.4.0 assistant parts are
+// rows in `session_part` (message `data.content` stays empty); earlier 2.x
+// folded them into `data`, which still syncs as part of the message row. The
+// synced set is project + session_v2 + session_message + session_part.
 const SchemaV2 = `
 CREATE TABLE IF NOT EXISTS project (
   id TEXT PRIMARY KEY,
@@ -89,6 +91,18 @@ CREATE TABLE IF NOT EXISTS session_message (
   data TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS session_message_session_idx ON session_message(session_id, time_created, id);
+CREATE TABLE IF NOT EXISTS session_part (
+  message_id TEXT NOT NULL REFERENCES session_message(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  call_id TEXT,
+  time_created INTEGER NOT NULL,
+  time_updated INTEGER NOT NULL,
+  data TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY(message_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS session_part_session_message_idx ON session_part(session_id, message_id, ordinal);
 `
 
 // CreateSchema builds fixture opencode tables.

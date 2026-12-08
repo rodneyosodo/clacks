@@ -17,16 +17,19 @@ import (
 )
 
 // schema describes the opencode table layout of one major version. v2 renamed
-// `session` to `session_v2`, folded `part` rows into `session_message.data`,
-// and dropped `todo`, so the table set differs per version even though the
-// record stream is identical.
+// `session` to `session_v2` and dropped `todo`. Early 2.x folded `part` rows
+// into `session_message.data`, but since 2.4.0 assistant parts are their own
+// rows in `session_part` and the message `data.content` is empty, so the
+// synced table set differs per version even though the record stream is
+// identical.
 type schema struct {
-	major   int
-	tables  []string // synced tables, parents before children
-	session string
-	message string
-	part    string
-	todo    string
+	major       int
+	tables      []string // synced tables, parents before children
+	session     string
+	message     string
+	part        string
+	sessionPart string // v2 part rows; empty when the database has no such table
+	todo        string
 }
 
 var (
@@ -39,10 +42,11 @@ var (
 		todo:    "todo",
 	}
 	schemaV2 = &schema{
-		major:   2,
-		tables:  []string{"project", "session_v2", "session_message"},
-		session: "session_v2",
-		message: "session_message",
+		major:       2,
+		tables:      []string{"project", "session_v2", "session_message", "session_part"},
+		session:     "session_v2",
+		message:     "session_message",
+		sessionPart: "session_part",
 	}
 )
 
@@ -155,6 +159,13 @@ func pkOf(table string, row map[string]any) string {
 		}
 
 		return sid + ":" + pos
+	case "session_part":
+		mid, _ := row["message_id"].(string)
+		if mid == "" {
+			return ""
+		}
+
+		return mid + ":" + fmt.Sprint(row["ordinal"])
 	default:
 		id, _ := row["id"].(string)
 
@@ -220,6 +231,15 @@ func resolveSchema(ctx context.Context, db *sql.DB, path string) (*schema, error
 	sc := schemaV1
 	if have["session_v2"] {
 		sc = schemaV2
+		if !have["session_part"] {
+			// Older 2.x databases predate the session_part table. Sync
+			// without it rather than failing: part rows arriving later
+			// are skipped with a warning on such a machine.
+			clone := *schemaV2
+			clone.tables = slices.DeleteFunc(slices.Clone(schemaV2.tables), func(t string) bool { return t == "session_part" })
+			clone.sessionPart = ""
+			sc = &clone
+		}
 	}
 	for _, t := range sc.tables {
 		if !have[t] {
@@ -265,12 +285,13 @@ func queryRows(ctx context.Context, db *sql.DB, q string, args ...any) ([]map[st
 }
 
 // scanChildren emits the rows of every child table this schema version has for
-// one session. v2 folds parts into the message row and has no todo, so the
-// empty table names in schemaV2 are skipped.
+// one session. v2 has no todo; its part rows live in session_part (when the
+// database has that table), so the empty table names are skipped.
 func scanChildren(ctx context.Context, db *sql.DB, sc *schema, emit func(string, map[string]any), sid string) error {
 	children := []struct{ table, order string }{
 		{sc.message, "time_created ASC, id ASC"},
 		{sc.part, "time_created ASC, id ASC"},
+		{sc.sessionPart, "time_created ASC, message_id ASC, ordinal ASC"},
 		{sc.todo, "position ASC"},
 	}
 	for _, c := range children {
@@ -553,7 +574,7 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 			// a table this database does not have are reported once, not per row.
 			if !skipped[ch.Table] {
 				skipped[ch.Table] = true
-				s.Warns = append(s.Warns, fmt.Sprintf("skipped table %q: not part of the local opencode %d schema (this machine runs a different opencode major than whoever uploaded it)", ch.Table, sc.major))
+				s.Warns = append(s.Warns, fmt.Sprintf("skipped table %q: not present in the local opencode %d database (this machine's opencode differs from whoever uploaded it)", ch.Table, sc.major))
 			}
 
 			continue
@@ -696,6 +717,20 @@ func pkColumns(table, pk string, cols map[string]any) ([]string, []any, error) {
 		cols["position"] = n
 
 		return []string{"session_id", "position"}, []any{sid, n}, nil
+	case "session_part":
+		mid, ord, ok := strings.Cut(pk, ":")
+		if !ok {
+			return nil, nil, fmt.Errorf("bad session_part pk %q", pk)
+		}
+		cols["message_id"] = mid
+		var n int
+		_, err := fmt.Sscan(ord, &n)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bad session_part pk %q", pk)
+		}
+		cols["ordinal"] = n
+
+		return []string{"message_id", "ordinal"}, []any{mid, n}, nil
 	default:
 		cols["id"] = pk
 
@@ -784,6 +819,15 @@ func (s *Source) applyTombstone(ctx context.Context, tx *sql.Tx, sc *schema, ch 
 		_, err := tx.ExecContext(ctx, q, args...)
 
 		return err
+	}
+	// The v2 session_part table has a composite key (message_id, ordinal).
+	if sc.sessionPart != "" && ch.Table == sc.sessionPart {
+		mid, ord, ok := strings.Cut(ch.PK, ":")
+		if !ok {
+			return nil
+		}
+
+		return del(`DELETE FROM `+sc.sessionPart+` WHERE message_id=? AND ordinal=?`, mid, ord)
 	}
 	// The v1 todo table is the one with a composite key.
 	if ch.Table == sc.todo {

@@ -6,7 +6,7 @@ opencode keeps sessions in a local SQLite database, so they never leave the mach
 
 ## Requirements
 
-- **opencode 1.18.x or 2.x.** clacks detects which schema your opencode uses and syncs the right tables. Sessions do not move between the two, so **machines you sync together must run the same major version** — a 1.x machine and a 2.x machine will sync cleanly but each keeps only its own half, since the underlying tables differ.
+- **opencode 1.18.x or 2.x.** clacks detects which schema your opencode uses and syncs the right tables. Sessions do not move between the two, so **machines you sync together must run the same major version** — a 1.x machine and a 2.x machine will sync cleanly but each keeps only its own half, since the underlying tables differ. Since opencode 2.4.0 assistant parts are stored in `session_part` instead of inside the message; clacks syncs that table too, and machines on an older 2.x database without it simply skip those rows.
 - A Go toolchain (1.27+) to build, or a release binary.
 - A machine to host the server. It can be a VPS, a NAS, or a laptop.
 
