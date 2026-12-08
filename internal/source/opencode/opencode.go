@@ -17,16 +17,19 @@ import (
 )
 
 // schema describes the opencode table layout of one major version. v2 renamed
-// `session` to `session_v2`, folded `part` rows into `session_message.data`,
-// and dropped `todo`, so the table set differs per version even though the
-// record stream is identical.
+// `session` to `session_v2` and dropped `todo`. Early 2.x folded `part` rows
+// into `session_message.data`, but since 2.4.0 assistant parts are their own
+// rows in `session_part` and the message `data.content` is empty, so the
+// synced table set differs per version even though the record stream is
+// identical.
 type schema struct {
-	major   int
-	tables  []string // synced tables, parents before children
-	session string
-	message string
-	part    string
-	todo    string
+	major       int
+	tables      []string // synced tables, parents before children
+	session     string
+	message     string
+	part        string
+	sessionPart string // v2 part rows; empty when the database has no such table
+	todo        string
 }
 
 var (
@@ -39,10 +42,11 @@ var (
 		todo:    "todo",
 	}
 	schemaV2 = &schema{
-		major:   2,
-		tables:  []string{"project", "session_v2", "session_message"},
-		session: "session_v2",
-		message: "session_message",
+		major:       2,
+		tables:      []string{"project", "session_v2", "session_message", "session_part"},
+		session:     "session_v2",
+		message:     "session_message",
+		sessionPart: "session_part",
 	}
 )
 
@@ -56,10 +60,22 @@ type Source struct {
 	LocalHome        string
 	Store            *record.Store // optional, for echo suppression on standalone Apply
 	Warns            []string
+	deferred         []record.Change // session_part changes skipped for lack of the table in the most recent Apply
 }
 
 // Tag implements source.Source.
 func (s *Source) Tag() string { return "opencode" }
+
+// Warnings returns the warnings recorded by the most recent Apply. The sync
+// layer logs them; standalone callers (tests) read them directly.
+func (s *Source) Warnings() []string { return s.Warns }
+
+// DeferredSkips returns the changes skipped by the most recent Apply only
+// because this database (opencode 2.x without the session_part table) cannot
+// hold them yet. The sync layer must not advance its applied cursor past
+// records containing these, so they replay once the database gains the
+// table (e.g. after upgrading opencode).
+func (s *Source) DeferredSkips() []record.Change { return s.deferred }
 
 func openRO(ctx context.Context, path string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
@@ -155,6 +171,13 @@ func pkOf(table string, row map[string]any) string {
 		}
 
 		return sid + ":" + pos
+	case "session_part":
+		mid, _ := row["message_id"].(string)
+		if mid == "" {
+			return ""
+		}
+
+		return mid + ":" + fmt.Sprint(row["ordinal"])
 	default:
 		id, _ := row["id"].(string)
 
@@ -220,6 +243,15 @@ func resolveSchema(ctx context.Context, db *sql.DB, path string) (*schema, error
 	sc := schemaV1
 	if have["session_v2"] {
 		sc = schemaV2
+		if !have["session_part"] {
+			// Older 2.x databases predate the session_part table. Sync
+			// without it rather than failing: part rows arriving later
+			// are skipped with a warning on such a machine.
+			clone := *schemaV2
+			clone.tables = slices.DeleteFunc(slices.Clone(schemaV2.tables), func(t string) bool { return t == "session_part" })
+			clone.sessionPart = ""
+			sc = &clone
+		}
 	}
 	for _, t := range sc.tables {
 		if !have[t] {
@@ -265,12 +297,13 @@ func queryRows(ctx context.Context, db *sql.DB, q string, args ...any) ([]map[st
 }
 
 // scanChildren emits the rows of every child table this schema version has for
-// one session. v2 folds parts into the message row and has no todo, so the
-// empty table names in schemaV2 are skipped.
+// one session. v2 has no todo; its part rows live in session_part (when the
+// database has that table), so the empty table names are skipped.
 func scanChildren(ctx context.Context, db *sql.DB, sc *schema, emit func(string, map[string]any), sid string) error {
 	children := []struct{ table, order string }{
 		{sc.message, "time_created ASC, id ASC"},
 		{sc.part, "time_created ASC, id ASC"},
+		{sc.sessionPart, "time_created ASC, message_id ASC, ordinal ASC"},
 		{sc.todo, "position ASC"},
 	}
 	for _, c := range children {
@@ -287,6 +320,83 @@ func scanChildren(ctx context.Context, db *sql.DB, sc *schema, emit func(string,
 	}
 
 	return nil
+}
+
+// childrenChanged reports whether the session's children need scanning
+// even though the session row itself is unchanged since the last sync:
+// either a child row's time_updated is newer than the synced session
+// version (child-only update), or a session_part row exists that was never
+// emitted (a session synced before clacks synced session_part, whose
+// parts must still be picked up after upgrading clacks). It is the cheap
+// pre-check that lets Scan skip re-reading a session's children otherwise.
+func childrenChanged(ctx context.Context, db *sql.DB, sc *schema, sid string, after int64, versions map[string]int64) (bool, error) {
+	for _, table := range []string{sc.message, sc.part, sc.sessionPart, sc.todo} {
+		if table == "" {
+			continue
+		}
+		if !isSafeIdent(table) {
+			return false, fmt.Errorf("unsafe table identifier %q", table)
+		}
+		var maxTU sql.NullInt64
+		err := db.QueryRowContext(ctx, `SELECT MAX(time_updated) FROM `+table+` WHERE session_id=?`, sid).Scan(&maxTU)
+		if err != nil {
+			return false, err
+		}
+		if maxTU.Valid && maxTU.Int64 > after {
+			return true, nil
+		}
+	}
+	if sc.sessionPart != "" {
+		unemitted, err := hasUnemittedPart(ctx, db, sc, sid, versions)
+		if err != nil {
+			return false, err
+		}
+		if unemitted {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// hasUnemittedPart reports whether the session has a session_part row with
+// no recorded version — i.e. one a previous clacks version never emitted.
+func hasUnemittedPart(ctx context.Context, db *sql.DB, sc *schema, sid string, versions map[string]int64) (bool, error) {
+	if !isSafeIdent(sc.sessionPart) {
+		return false, fmt.Errorf("unsafe table identifier %q", sc.sessionPart)
+	}
+	rows, err := queryRows(ctx, db, `SELECT message_id, ordinal FROM `+sc.sessionPart+` WHERE session_id=?`, sid)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range rows {
+		mid, _ := r["message_id"].(string)
+		pk := fmt.Sprintf("%s:%d", mid, toInt64(r["ordinal"]))
+		if _, ok := versions[record.VersionKey(sc.sessionPart, pk)]; !ok {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// rowExists reports whether a row with the table's primary key still exists.
+func rowExists(ctx context.Context, db *sql.DB, table, pk string) (bool, error) {
+	if !isSafeIdent(table) {
+		return false, fmt.Errorf("unsafe table identifier %q", table)
+	}
+	pkCols, pkVals, err := pkColumns(table, pk, map[string]any{})
+	if err != nil {
+		return false, err
+	}
+	set := make([]string, len(pkCols))
+	for i, c := range pkCols {
+		set[i] = c + "=?"
+	}
+	var n int
+	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE `+strings.Join(set, " AND "), pkVals...).Scan(&n)
+
+	return n > 0, err
 }
 
 // Scan implements source.Source: local opencode.db -> changes.
@@ -371,7 +481,18 @@ func (s *Source) Scan(ctx context.Context, versions map[string]int64) ([]record.
 			}
 		}
 		if sessKnown && sessTU <= knownSess {
-			continue // session and (by invariant) children unchanged
+			// The session row is unchanged, but a child row (e.g. a
+			// session_part) may have been updated without the session's
+			// time_updated advancing, or parts synced before clacks
+			// handled session_part were never emitted. Only skip the
+			// child scan when neither applies.
+			changed, err := childrenChanged(ctx, db, sc, sid, knownSess, versions)
+			if err != nil {
+				return nil, err
+			}
+			if !changed {
+				continue
+			}
 		}
 		emitIfNew(sc.session, full[0])
 		if err := scanChildren(ctx, db, sc, emitIfNew, sid); err != nil {
@@ -379,17 +500,13 @@ func (s *Source) Scan(ctx context.Context, versions map[string]int64) ([]record.
 		}
 	}
 
-	// Deletes: sessions tracked in versions but gone locally.
+	// Deletes: tracked rows that are gone locally.
 	if s.PropagateDeletes {
-		for key := range versions {
-			parts := strings.SplitN(key, "\x00", 2)
-			if len(parts) != 2 || parts[0] != sc.session {
-				continue
-			}
-			if !liveSessions[parts[1]] {
-				out = append(out, record.Change{Table: sc.session, PK: parts[1], Tombstone: true, Version: s.Version})
-			}
+		dels, err := s.deleteChanges(ctx, db, sc, versions, liveSessions)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, dels...)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -479,6 +596,10 @@ func rewriteHome(p, localHome string) string {
 
 // Apply implements source.Source: changes -> local opencode.db.
 func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
+	// Warnings and deferred skips describe this Apply only; the sync layer
+	// drains them after each call.
+	s.Warns = nil
+	s.deferred = nil
 	if len(changes) == 0 {
 		return nil
 	}
@@ -532,6 +653,12 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 	defer func() { _ = tx.Rollback() }()
 
 	skipped := map[string]bool{}
+	warnSkip := func(table string) {
+		if !skipped[table] {
+			skipped[table] = true
+			s.Warns = append(s.Warns, fmt.Sprintf("skipped table %q: not present in the local opencode %d database (this machine's opencode differs from whoever uploaded it)", table, sc.major))
+		}
+	}
 
 	for _, ch := range ordered {
 		select {
@@ -540,6 +667,14 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 		default:
 		}
 		if ch.Tombstone {
+			if !slices.Contains(sc.tables, ch.Table) {
+				// Same warning path as skipped rows below, instead of
+				// silently discarding deletes for absent tables.
+				warnSkip(ch.Table)
+				s.deferSessionPart(sc, ch)
+
+				continue
+			}
 			if err := s.applyTombstone(ctx, tx, sc, ch); err != nil {
 				return err
 			}
@@ -551,10 +686,8 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 		if !ok {
 			// Expected when machines run different opencode majors: records for
 			// a table this database does not have are reported once, not per row.
-			if !skipped[ch.Table] {
-				skipped[ch.Table] = true
-				s.Warns = append(s.Warns, fmt.Sprintf("skipped table %q: not part of the local opencode %d schema (this machine runs a different opencode major than whoever uploaded it)", ch.Table, sc.major))
-			}
+			warnSkip(ch.Table)
+			s.deferSessionPart(sc, ch)
 
 			continue
 		}
@@ -696,6 +829,20 @@ func pkColumns(table, pk string, cols map[string]any) ([]string, []any, error) {
 		cols["position"] = n
 
 		return []string{"session_id", "position"}, []any{sid, n}, nil
+	case "session_part":
+		mid, ord, ok := strings.Cut(pk, ":")
+		if !ok {
+			return nil, nil, fmt.Errorf("bad session_part pk %q", pk)
+		}
+		cols["message_id"] = mid
+		var n int
+		_, err := fmt.Sscan(ord, &n)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bad session_part pk %q", pk)
+		}
+		cols["ordinal"] = n
+
+		return []string{"message_id", "ordinal"}, []any{mid, n}, nil
 	default:
 		cols["id"] = pk
 
@@ -754,6 +901,48 @@ func (s *Source) ListSessions(ctx context.Context, versions map[string]int64) ([
 	return out, nil
 }
 
+func (s *Source) deferSessionPart(sc *schema, ch record.Change) {
+	if sc.major == 2 && ch.Table == "session_part" {
+		s.deferred = append(s.deferred, ch)
+	}
+}
+
+// deleteChanges returns tombstones for tracked rows that no longer exist
+// locally: deleted sessions, and children deleted while their parent
+// remains (without a tombstone peers would keep the deleted row forever;
+// deleting a session cascades, but a lone part/message delete does not).
+func (s *Source) deleteChanges(ctx context.Context, db *sql.DB, sc *schema, versions map[string]int64, liveSessions map[string]bool) ([]record.Change, error) {
+	var out []record.Change
+	for key := range versions {
+		parts := strings.SplitN(key, "\x00", 2)
+		if len(parts) != 2 || parts[0] != sc.session {
+			continue
+		}
+		if !liveSessions[parts[1]] {
+			out = append(out, record.Change{Table: sc.session, PK: parts[1], Tombstone: true, Version: s.Version})
+		}
+	}
+	for key := range versions {
+		parts := strings.SplitN(key, "\x00", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		table, pk := parts[0], parts[1]
+		if table == "project" || table == sc.session || !slices.Contains(sc.tables, table) {
+			continue
+		}
+		exists, err := rowExists(ctx, db, table, pk)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			out = append(out, record.Change{Table: table, PK: pk, Tombstone: true, Version: s.Version})
+		}
+	}
+
+	return out, nil
+}
+
 func (s *Source) home() string {
 	if s.LocalHome != "" {
 		return s.LocalHome
@@ -784,6 +973,15 @@ func (s *Source) applyTombstone(ctx context.Context, tx *sql.Tx, sc *schema, ch 
 		_, err := tx.ExecContext(ctx, q, args...)
 
 		return err
+	}
+	// The v2 session_part table has a composite key (message_id, ordinal).
+	if sc.sessionPart != "" && ch.Table == sc.sessionPart {
+		mid, ord, ok := strings.Cut(ch.PK, ":")
+		if !ok {
+			return nil
+		}
+
+		return del(`DELETE FROM `+sc.sessionPart+` WHERE message_id=? AND ordinal=?`, mid, ord)
 	}
 	// The v1 todo table is the one with a composite key.
 	if ch.Table == sc.todo {

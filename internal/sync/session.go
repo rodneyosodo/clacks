@@ -354,7 +354,6 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			start = uint64(cursor) + 1
 		}
 		maxIdx, _ := status.MaxIdx(host, src.Tag())
-		var changes []record.Change
 		batchStart := start
 		for batchStart <= maxIdx {
 			recs, err := s.Store.List(ctx, host, src.Tag(), batchStart, 100)
@@ -364,35 +363,105 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			if len(recs) == 0 {
 				break
 			}
-			for _, r := range recs {
+			// Decode per record so the applied cursor can stop at the
+			// first record the source deferred (see below).
+			recChanges := make([][]record.Change, len(recs))
+			var changes []record.Change
+			for i, r := range recs {
 				aad := aadFor(r.ID, r.Host, r.Tag, r.Idx)
 				ch, err := record.DecodePayload(s.Key, aad, r.Nonce, r.Data)
 				if err != nil {
 					return fmt.Errorf("decrypt %s/%d: %w (wrong key? run `clacks key` on the other machine)", host, r.Idx, err)
 				}
+				recChanges[i] = ch
 				changes = append(changes, ch...)
+			}
+			if len(changes) > 0 {
+				slog.Info("applying remote changes", slog.String("tag", src.Tag()), slog.Int("changes", len(changes)))
+				if err := src.Apply(ctx, changes); err != nil {
+					return err
+				}
+				logSourceWarnings(src)
+			}
+			deferred := deferredSkipKeys(src)
+			// Advance the cursor only over records the source fully
+			// applied. A record containing a deferred change (e.g.
+			// session_part rows this database cannot hold yet) stops the
+			// watermark: later records still applied above, and
+			// re-applying them next sync is idempotent, but the deferred
+			// records replay once the source can hold them.
+			for i, r := range recs {
+				if hasAnyKey(recChanges[i], deferred) {
+					break
+				}
 				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), r.Idx); err != nil {
+					return err
+				}
+			}
+			// Echo suppression for applied rows; deferred rows keep no
+			// row version so they are not mistaken for synced.
+			for _, ch := range changes {
+				if deferred[record.VersionKey(ch.Table, ch.PK)] {
+					continue
+				}
+				if err := s.Store.SetRowVersion(ctx, ch.Table, ch.PK, ch.TimeUpdated); err != nil {
 					return err
 				}
 			}
 			batchStart = recs[len(recs)-1].Idx + 1
 		}
-		if len(changes) > 0 {
-			slog.Info("applying remote changes", slog.String("tag", src.Tag()), slog.Int("changes", len(changes)))
-			if err := src.Apply(ctx, changes); err != nil {
-				return err
-			}
-			// Echo suppression for applied rows.
-			for _, ch := range changes {
-				if err := s.Store.SetRowVersion(ctx, ch.Table, ch.PK, ch.TimeUpdated); err != nil {
-					return err
-				}
-			}
-		}
 		_ = ctx
 	}
 
 	return nil
+}
+
+// sourceWarnings is implemented by sources that collect operator-visible
+// warnings during Apply.
+type sourceWarnings interface {
+	Warnings() []string
+}
+
+// sourceDeferred is implemented by sources that skip changes only because
+// the local store cannot hold them yet and could replay them later.
+type sourceDeferred interface {
+	DeferredSkips() []record.Change
+}
+
+func logSourceWarnings(src source.Source) {
+	w, ok := src.(sourceWarnings)
+	if !ok {
+		return
+	}
+	for _, msg := range w.Warnings() {
+		slog.Warn(msg, slog.String("tag", src.Tag()))
+	}
+}
+
+func deferredSkipKeys(src source.Source) map[string]bool {
+	keys := map[string]bool{}
+	d, ok := src.(sourceDeferred)
+	if !ok {
+		return keys
+	}
+	for _, ch := range d.DeferredSkips() {
+		keys[record.VersionKey(ch.Table, ch.PK)] = true
+	}
+
+	return keys
+}
+
+func hasAnyKey(changes []record.Change, keys map[string]bool) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	for _, ch := range changes {
+		if keys[record.VersionKey(ch.Table, ch.PK)] {
+			return true
+		}
+	}
+
+	return false
 }
 
 func statusKeys(status record.Status, tag string) ([]string, bool) {
