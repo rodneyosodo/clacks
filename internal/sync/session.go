@@ -53,6 +53,14 @@ func (s *Session) Sync(ctx context.Context) error {
 		}
 		switch d.Op {
 		case Upload:
+			// Fill any gap below the remote maximum first: Diff compares
+			// only maxima, so a local hole beside a remote copy would
+			// otherwise never be downloaded.
+			if d.Remote != nil {
+				if err := s.fillGap(ctx, d.Host, d.Tag, *d.Remote); err != nil {
+					return err
+				}
+			}
 			slog.Info("uploading", slog.String("host", d.Host), slog.String("tag", d.Tag))
 			if err := s.upload(ctx, d.Host, d.Tag, remote); err != nil {
 				return err
@@ -62,11 +70,20 @@ func (s *Session) Sync(ctx context.Context) error {
 			if d.Remote == nil {
 				continue
 			}
-			if err := s.download(ctx, d.Host, d.Tag, local, *d.Remote); err != nil {
+			if err := s.download(ctx, d.Host, d.Tag, *d.Remote); err != nil {
 				return err
 			}
 		case Noop:
-			slog.Debug("up to date", slog.String("host", d.Host), slog.String("tag", d.Tag))
+			// Equal maxima can still hide a gap (a failed page beside a
+			// committed later page). Check contiguity before declaring
+			// the series up to date.
+			if d.Remote != nil {
+				if err := s.fillGap(ctx, d.Host, d.Tag, *d.Remote); err != nil {
+					return err
+				}
+			} else {
+				slog.Debug("up to date", slog.String("host", d.Host), slog.String("tag", d.Tag))
+			}
 		}
 	}
 
@@ -306,16 +323,30 @@ func (s *Session) upload(ctx context.Context, host, tag string, remote record.St
 	})
 }
 
+// fillGap downloads any missing records below remoteMax, when the local
+// series has a hole. Diff sees only maxima, so without this an equal (or
+// locally ahead) maximum would mask a gap forever.
+func (s *Session) fillGap(ctx context.Context, host, tag string, remoteMax uint64) error {
+	start, err := s.Store.ContiguousStart(ctx, host, tag)
+	if err != nil {
+		return err
+	}
+	if start > remoteMax {
+		return nil
+	}
+	slog.Info("downloading missing records", slog.String("host", host), slog.String("tag", tag), slog.Uint64("from", start))
+
+	return s.download(ctx, host, tag, remoteMax)
+}
+
 // download pulls every record up to remoteMax. Knowing the remote high-water
 // mark up front means we can size the work exactly instead of probing until a
 // short page comes back.
-func (s *Session) download(ctx context.Context, host, tag string, local record.Status, remoteMax uint64) error {
+func (s *Session) download(ctx context.Context, host, tag string, remoteMax uint64) error {
 	// Resume from the first missing index, not max+1: page workers commit
 	// out of order, so a failed lower page beside a committed higher page
 	// would otherwise be skipped forever (and apply's cursor would jump
-	// over it). `local` is kept for the call signature; the contiguous
-	// start is read from the store itself.
-	_ = local
+	// over it).
 	start, err := s.Store.ContiguousStart(ctx, host, tag)
 	if err != nil {
 		return err

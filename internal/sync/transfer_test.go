@@ -198,15 +198,11 @@ func TestUploadDownloadMultiPage(t *testing.T) {
 
 	// Now a second machine pulls it all down.
 	b := newSession(t, url, tok, "host-b")
-	blocal, err := b.Store.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	remoteMax := uint64(n - 1)
-	if err := b.download(ctx, a.HostID, "opencode", blocal, remoteMax); err != nil {
+	if err := b.download(ctx, a.HostID, "opencode", remoteMax); err != nil {
 		t.Fatal("download:", err)
 	}
-	blocal, err = b.Store.Status(ctx)
+	blocal, err := b.Store.Status(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,12 +233,8 @@ func TestDownloadEmptyRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := newSession(t, url, tok, "host-b")
-	blocal, err := b.Store.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// Download a range beyond what the server holds: must be a clean no-op.
-	if err := b.download(ctx, a.HostID, "opencode", blocal, 9999); err != nil {
+	if err := b.download(ctx, a.HostID, "opencode", 9999); err != nil {
 		t.Fatal(err)
 	}
 	cnt, err := b.Store.Count(ctx)
@@ -251,5 +243,37 @@ func TestDownloadEmptyRange(t *testing.T) {
 	}
 	if cnt != 3 {
 		t.Fatalf("got %d records, want 3", cnt)
+	}
+}
+
+// TestSyncFillsGapWhenMaximaEqual: a missing middle record (as left by a
+// failed lower download page beside a committed higher one) must be
+// re-fetched even though local and remote maxima agree, where Diff alone
+// would report Noop.
+func TestSyncFillsGapWhenMaximaEqual(t *testing.T) {
+	url, tok := newTransferServer(t)
+	a := newSession(t, url, tok, "host-a")
+	seedRecords(t, a, 5)
+	ctx := t.Context()
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal("a sync:", err)
+	}
+
+	b := newSession(t, url, tok, "host-b")
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b first sync:", err)
+	}
+	if got, err := b.Store.ContiguousStart(ctx, "host-a", "opencode"); err != nil || got != 5 {
+		t.Fatalf("after first sync contiguous start = %d, %v; want 5", got, err)
+	}
+	// Punch a hole: maxima still agree (4 == 4), indices 0,1,3,4 remain.
+	if _, err := b.Store.DB().ExecContext(ctx, `DELETE FROM records WHERE host='host-a' AND idx=2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b second sync:", err)
+	}
+	if got, err := b.Store.ContiguousStart(ctx, "host-a", "opencode"); err != nil || got != 5 {
+		t.Fatalf("gap not filled: contiguous start = %d, %v; want 5", got, err)
 	}
 }

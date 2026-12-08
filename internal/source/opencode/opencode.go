@@ -219,25 +219,46 @@ func parseLeadingInt(s string) int64 {
 		neg = s[i] == '-'
 		i++
 	}
-	var n int64
+	// Accumulate the magnitude as uint64 with an overflow check against
+	// the int64 range; out-of-range values return 0 (the previous
+	// fmt.Sscan behaviour on overflow) rather than wrapping to a wrong
+	// row's compound key.
+	limit := uint64(maxInt64)
+	if neg {
+		limit++
+	}
+	var n uint64
 	digits := 0
 	for ; i < len(s); i++ {
 		c := s[i]
 		if c < '0' || c > '9' {
 			break
 		}
-		n = n*10 + int64(c-'0')
+		d := uint64(c - '0')
+		if n > (limit-d)/10 {
+			return 0
+		}
+		n = n*10 + d
 		digits++
 	}
 	if digits == 0 {
 		return 0
 	}
 	if neg {
-		return -n
+		if n == uint64(maxInt64)+1 {
+			return minInt64
+		}
+
+		return -int64(n)
 	}
 
-	return n
+	return int64(n)
 }
+
+const (
+	maxInt64 = int64(^uint64(0) >> 1)
+	minInt64 = -maxInt64 - 1
+)
 
 // resolveSchema identifies the opencode major version from its table names and
 // verifies every table clacks needs is present. We deliberately do NOT create

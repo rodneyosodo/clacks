@@ -249,10 +249,11 @@ func (c *Client) doRaw(ctx context.Context, method, path string, raw []byte, out
 		return &httpError{code: resp.StatusCode, body: string(b)}
 	}
 	if out == nil {
-		// Drain (bounded) so the connection can return to the pool,
-		// without materialising a success body nobody reads. A truncated
-		// body is an error, not a silent success.
-		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20)); err != nil {
+		// Drain to EOF (streamed to Discard, never retained) so the
+		// connection can return to the pool and a truncated body at any
+		// size surfaces as an error instead of silent success. A bounded
+		// read would report success for a body cut after the limit.
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 			return err
 		}
 
@@ -268,9 +269,12 @@ func (c *Client) doRaw(ctx context.Context, method, path string, raw []byte, out
 	dec := json.NewDecoder(resp.Body)
 	if err := dec.Decode(fresh.Interface()); err != nil {
 		if errors.Is(err, io.EOF) {
-			reflect.ValueOf(out).Elem().Set(fresh.Elem())
-
-			return nil // empty success body
+			// No JSON value at all (empty/whitespace body): every
+			// endpoint that takes `out` answers with a JSON value, so
+			// this is a truncated/malformed response, not an empty
+			// result — treating it as success would silently drop e.g.
+			// a whole download page.
+			return io.ErrUnexpectedEOF
 		}
 
 		return err

@@ -299,7 +299,9 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = rows.Close() }()
-	out := make([]*record.Record, 0, count)
+	// count is validated to <= 1000 above; keep the capacity hint modest
+	// regardless so allocation size never depends on request input alone.
+	out := make([]*record.Record, 0, min(count, 128))
 	for rows.Next() {
 		rec := &record.Record{}
 		if err := rows.Scan(&rec.ID, &rec.Host, &rec.Tag, &rec.Idx, &rec.Version, &rec.Timestamp, &rec.Nonce, &rec.Data); err != nil {

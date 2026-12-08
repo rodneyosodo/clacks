@@ -147,3 +147,47 @@ func TestUploadRetriesTruncatedBody(t *testing.T) {
 		t.Fatalf("handler called %d times, want 2 (one truncated attempt + retry)", got)
 	}
 }
+
+func TestStatusWhitespaceOnlyBodyFails(t *testing.T) {
+	shrinkBackoff(t)
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte("  \n"))
+	}))
+	defer ts.Close()
+	if _, err := New(ts.URL, "", false).Status(t.Context()); err == nil {
+		t.Fatal("whitespace-only response (no JSON value) must fail, not look like an empty status")
+	}
+	// EOF-without-value is classified retryable, so all attempts are used.
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("handler called %d times, want 5 attempts", got)
+	}
+}
+
+func TestUploadRetriesLongTruncatedBody(t *testing.T) {
+	shrinkBackoff(t)
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			big := make([]byte, (1<<20)+12345)
+			for i := range big {
+				big[i] = 'x'
+			}
+			w.Header().Set("Content-Length", "4000000")
+			_, _ = w.Write(big)
+
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer ts.Close()
+	c := New(ts.URL, "", false)
+	recs := []*record.Record{{ID: "r1", Host: "h", Tag: "opencode", Idx: 0, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}}
+	if err := c.Upload(t.Context(), recs); err != nil {
+		t.Fatalf("body truncated after >1MiB must be retryable, not silent success: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("handler called %d times, want 2", got)
+	}
+}

@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"runtime/debug"
 	"strings"
 	"time"
 
@@ -416,12 +415,6 @@ func daemonCmd() *cobra.Command {
 				} else {
 					slog.Info("sync complete", slog.Duration("took", time.Since(start)))
 				}
-				// A sync allocates large transient state (row-version
-				// maps, change batches). Return it to the OS instead of
-				// holding the peak RSS for the whole idle interval:
-				// once per sync_frequency this costs far less CPU than
-				// the GC/scavenger work it replaces between syncs.
-				debug.FreeOSMemory()
 				timer := time.NewTimer(interval)
 				select {
 				case <-ctx.Done():
