@@ -7,11 +7,15 @@ import (
 	"strings"
 )
 
-type ctxUserKey struct{}
+// ctxAuthKey carries the authenticated identity in a single context value
+// (username for handlers/logging, token so logout can revoke it and
+// password change can keep it).
+type ctxAuthKey struct{}
 
-// ctxTokenKey carries the bearer token that authenticated the request, so
-// handlers can act on it (logout revokes it, password change keeps it).
-type ctxTokenKey struct{}
+type authInfo struct {
+	user  string
+	token string
+}
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -31,11 +35,13 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 
 			return
 		}
-		if p, ok := r.Context().Value(logUserKey{}).(*string); ok {
-			*p = user
+		// The access-log recorder (when requestLog wrapped us) reads the
+		// user back off the writer after the handler runs; no context
+		// value is spent on it.
+		if rec, ok := w.(*statusRecorder); ok {
+			rec.user = user
 		}
-		ctx := context.WithValue(r.Context(), ctxUserKey{}, user)
-		ctx = context.WithValue(ctx, ctxTokenKey{}, tok)
+		ctx := context.WithValue(r.Context(), ctxAuthKey{}, authInfo{user: user, token: tok})
 		next(w, r.WithContext(ctx))
 	}
 }

@@ -1,15 +1,17 @@
 package opencode
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/rodneyosodo/clacks/internal/record"
@@ -148,36 +150,34 @@ func siblingHint(path string) string {
 	return fmt.Sprintf("; other opencode databases here: %s (set [sources.opencode] path to the one opencode uses — see `opencode debug paths db`)", strings.Join(sibs, ", "))
 }
 
-// rowToChange converts a scanned row map into a Change.
+// rowToChange converts a scanned row map into a Change. The map is adopted
+// as the change's Columns (callers build a fresh map per row), not copied.
 func rowToChange(table string, row map[string]any, version string) (record.Change, bool) {
 	tu := toInt64(row["time_updated"])
 	pk := pkOf(table, row)
 	if pk == "" {
 		return record.Change{}, false
 	}
-	cols := make(map[string]any, len(row))
-	maps.Copy(cols, row)
 
-	return record.Change{Table: table, PK: pk, TimeUpdated: tu, Columns: cols, Version: version}, true
+	return record.Change{Table: table, PK: pk, TimeUpdated: tu, Columns: row, Version: version}, true
 }
 
 func pkOf(table string, row map[string]any) string {
 	switch table {
 	case "todo":
 		sid, _ := row["session_id"].(string)
-		pos := fmt.Sprint(row["position"])
 		if sid == "" {
 			return ""
 		}
 
-		return sid + ":" + pos
+		return sid + ":" + strconv.FormatInt(toInt64(row["position"]), 10)
 	case "session_part":
 		mid, _ := row["message_id"].(string)
 		if mid == "" {
 			return ""
 		}
 
-		return mid + ":" + fmt.Sprint(row["ordinal"])
+		return mid + ":" + strconv.FormatInt(toInt64(row["ordinal"]), 10)
 	default:
 		id, _ := row["id"].(string)
 
@@ -186,7 +186,9 @@ func pkOf(table string, row map[string]any) string {
 }
 
 // toInt64 coerces the driver values SQLite hands back (int64, []byte, string)
-// into an integer. Unparseable values become 0.
+// into an integer. Unparseable values become 0. The string/[]byte path is a
+// hand parser: fmt.Sscan (reflection over a fresh string copy) was the slow
+// path for text-typed integer columns.
 func toInt64(v any) int64 {
 	switch t := v.(type) {
 	case int64:
@@ -196,31 +198,82 @@ func toInt64(v any) int64 {
 	case float64:
 		return int64(t)
 	case []byte:
-		var n int64
-		_, err := fmt.Sscan(string(t), &n)
-		if err != nil {
-			return 0
-		}
-
-		return n
+		return parseLeadingInt(string(t))
 	case string:
-		var n int64
-		_, err := fmt.Sscan(t, &n)
-		if err != nil {
-			return 0
-		}
-
-		return n
+		return parseLeadingInt(t)
 	default:
 		return 0
 	}
+}
+
+// parseLeadingInt parses an optional sign and leading digits, like the
+// leading-number behaviour of fmt.Sscan on a plain decimal. Leading
+// whitespace is skipped, as Sscan does: SQLite may hand back text-typed
+// integers like " 42", and returning 0 would corrupt compound PKs.
+func parseLeadingInt(s string) int64 {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\v' || s[i] == '\f') {
+		i++
+	}
+	neg := false
+	if i < len(s) && (s[i] == '-' || s[i] == '+') {
+		neg = s[i] == '-'
+		i++
+	}
+	// Accumulate the magnitude as uint64 with an overflow check against
+	// the int64 range; out-of-range values return 0 (the previous
+	// fmt.Sscan behaviour on overflow) rather than wrapping to a wrong
+	// row's compound key.
+	limit := uint64(maxInt64)
+	if neg {
+		limit++
+	}
+	var n uint64
+	digits := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		d := uint64(c - '0')
+		if n > (limit-d)/10 {
+			return 0
+		}
+		n = n*10 + d
+		digits++
+	}
+	if digits == 0 {
+		return 0
+	}
+	if neg {
+		if n == uint64(maxInt64)+1 {
+			return minInt64
+		}
+
+		return -int64(n)
+	}
+
+	return int64(n)
+}
+
+const (
+	maxInt64 = int64(^uint64(0) >> 1)
+	minInt64 = -maxInt64 - 1
+)
+
+// querier is the read surface shared by *sql.DB and *sql.Tx, so Scan can
+// run every read inside one read transaction (a single WAL snapshot)
+// while Apply and ListSessions keep using the DB handle.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // resolveSchema identifies the opencode major version from its table names and
 // verifies every table clacks needs is present. We deliberately do NOT create
 // the tables ourselves: opencode owns its schema via drizzle migrations, and
 // pre-creating a subset would collide with them.
-func resolveSchema(ctx context.Context, db *sql.DB, path string) (*schema, error) {
+func resolveSchema(ctx context.Context, db querier, path string) (*schema, error) {
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
 	if err != nil {
 		return nil, fmt.Errorf("opencode database at %s: %w", path, err)
@@ -266,40 +319,74 @@ func resolveSchema(ctx context.Context, db *sql.DB, path string) (*schema, error
 }
 
 // queryRows runs q and returns rows as column maps.
-func queryRows(ctx context.Context, db *sql.DB, q string, args ...any) ([]map[string]any, error) {
-	rows, err := db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
+func queryRows(ctx context.Context, db querier, q string, args ...any) ([]map[string]any, error) {
 	var out []map[string]any
-	for rows.Next() {
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
-		}
-		m := map[string]any{}
+	err := forEachRow(ctx, db, q, func(cols []string, vals []any) error {
+		m := make(map[string]any, len(cols))
 		for i, c := range cols {
 			m[c] = vals[i]
 		}
 		out = append(out, m)
+
+		return nil
+	}, args...)
+	if err != nil {
+		return nil, err
 	}
 
-	return out, rows.Err()
+	return out, nil
+}
+
+// forEachRow streams q's rows into visit, reusing one scan buffer across
+// rows instead of allocating a value slice per row. visit must not retain
+// vals itself; it may retain the values it copies into its own structures.
+func forEachRow(ctx context.Context, db querier, q string, visit func(cols []string, vals []any) error, args ...any) error {
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		if err := visit(cols, vals); err != nil {
+			return err
+		}
+	}
+
+	return rows.Err()
+}
+
+// colIndex returns the index of name in cols, or -1.
+func colIndex(cols []string, name string) int {
+	for i, c := range cols {
+		if c == name {
+			return i
+		}
+	}
+
+	return -1
 }
 
 // scanChildren emits the rows of every child table this schema version has for
-// one session. v2 has no todo; its part rows live in session_part (when the
-// database has that table), so the empty table names are skipped.
-func scanChildren(ctx context.Context, db *sql.DB, sc *schema, emit func(string, map[string]any), sid string) error {
+// one session that pass the same filters emitIfNew applies (time_updated
+// after since and after the row's recorded version). v2 has no todo; its part
+// rows live in session_part (when the database has that table), so the empty
+// table names are skipped. Rows are streamed and filtered before any column
+// map is built, so an unchanged child costs no map allocation — previously
+// every child row of every scanned session was materialised as a map (and
+// held in a slice) only to be discarded by emitIfNew.
+func scanChildren(ctx context.Context, db querier, sc *schema, sid string, since int64, versions map[string]int64, version string, emit func(record.Change)) error {
 	children := []struct{ table, order string }{
 		{sc.message, "time_created ASC, id ASC"},
 		{sc.part, "time_created ASC, id ASC"},
@@ -310,27 +397,245 @@ func scanChildren(ctx context.Context, db *sql.DB, sc *schema, emit func(string,
 		if c.table == "" {
 			continue
 		}
-		rows, err := queryRows(ctx, db, `SELECT * FROM `+c.table+` WHERE session_id=? ORDER BY `+c.order, sid)
+		if !isSafeIdent(c.table) {
+			return fmt.Errorf("unsafe table identifier %q", c.table)
+		}
+		// PK kind resolved once per table: 0 = id, 1 = todo, 2 = session_part.
+		kind := 0
+		switch c.table {
+		case "todo":
+			kind = 1
+		case "session_part":
+			kind = 2
+		}
+		// Column indices are resolved once per table, on the first row.
+		init := false
+		var tuIdx, idIdx, sidIdx, posIdx, midIdx, ordIdx int
+		err := forEachRow(ctx, db, `SELECT * FROM `+c.table+` WHERE session_id=? ORDER BY `+c.order, func(cols []string, vals []any) error {
+			if !init {
+				tuIdx = colIndex(cols, "time_updated")
+				idIdx = colIndex(cols, "id")
+				sidIdx = colIndex(cols, "session_id")
+				posIdx = colIndex(cols, "position")
+				midIdx = colIndex(cols, "message_id")
+				ordIdx = colIndex(cols, "ordinal")
+				init = true
+			}
+			var tu int64
+			if tuIdx >= 0 {
+				tu = toInt64(vals[tuIdx])
+			}
+			if tu <= since {
+				return nil
+			}
+			var pk string
+			switch kind {
+			case 1:
+				if sidIdx >= 0 && posIdx >= 0 {
+					if sid, _ := vals[sidIdx].(string); sid != "" {
+						pk = sid + ":" + strconv.FormatInt(toInt64(vals[posIdx]), 10)
+					}
+				}
+			case 2:
+				if midIdx >= 0 && ordIdx >= 0 {
+					if mid, _ := vals[midIdx].(string); mid != "" {
+						pk = mid + ":" + strconv.FormatInt(toInt64(vals[ordIdx]), 10)
+					}
+				}
+			default:
+				if idIdx >= 0 {
+					pk, _ = vals[idIdx].(string)
+				}
+			}
+			if pk == "" {
+				return nil
+			}
+			if known, ok := versions[record.VersionKey(c.table, pk)]; ok && tu <= known {
+				return nil
+			}
+			row := make(map[string]any, len(cols))
+			for i, name := range cols {
+				row[name] = vals[i]
+			}
+			emit(record.Change{Table: c.table, PK: pk, TimeUpdated: tu, Columns: row, Version: version})
+
+			return nil
+		}, sid)
 		if err != nil {
 			return err
-		}
-		for _, r := range rows {
-			emit(c.table, r)
 		}
 	}
 
 	return nil
 }
 
-// childrenChanged reports whether the session's children need scanning
-// even though the session row itself is unchanged since the last sync:
-// either a child row's time_updated is newer than the synced session
-// version (child-only update), or a session_part row exists that was never
-// emitted (a session synced before clacks synced session_part, whose
-// parts must still be picked up after upgrading clacks). It is the cheap
-// pre-check that lets Scan skip re-reading a session's children otherwise.
-func childrenChanged(ctx context.Context, db *sql.DB, sc *schema, sid string, after int64, versions map[string]int64) (bool, error) {
-	for _, table := range []string{sc.message, sc.part, sc.sessionPart, sc.todo} {
+// childIndex answers "did this unchanged session's children change?" for
+// the candidate sessions of one Scan. Work stays proportional to the
+// candidate set: small sets use per-session scoped lookups (an index probe
+// per table), large sets use grouped queries restricted to the candidate
+// IDs (chunked IN lists). Scanning a whole child history to answer for one
+// session selected by `since` was the disproportionate case this replaces.
+type childIndex struct {
+	maxTU         map[string]map[string]int64 // table -> session id -> max time_updated (bulk mode)
+	unemittedPart map[string]bool             // session ids with an unemitted session_part row (bulk mode)
+
+	// Scoped mode (small candidate sets): answer per session with queries.
+	scoped   bool
+	db       querier
+	sc       *schema
+	versions map[string]int64
+}
+
+// scopedChildLimit is the candidate count at or below which per-session
+// scoped lookups beat grouped scans.
+const scopedChildLimit = 32
+
+func buildChildIndex(ctx context.Context, db querier, sc *schema, versions map[string]int64, candidates map[string]bool) (*childIndex, error) {
+	idx := &childIndex{
+		maxTU:         map[string]map[string]int64{},
+		unemittedPart: map[string]bool{},
+		db:            db,
+		sc:            sc,
+		versions:      versions,
+	}
+	if len(candidates) <= scopedChildLimit {
+		idx.scoped = true
+
+		return idx, nil
+	}
+	chunks := sessionChunks(candidates, 500)
+	for _, table := range []string{sc.message, sc.part, sc.todo} {
+		if table == "" {
+			continue
+		}
+		if !isSafeIdent(table) {
+			return nil, fmt.Errorf("unsafe table identifier %q", table)
+		}
+		m := map[string]int64{}
+		for _, chunk := range chunks {
+			placeholders, args := inPlaceholders(chunk)
+			q := `SELECT session_id, MAX(time_updated) FROM ` + table + ` WHERE session_id IN (` + placeholders + `) GROUP BY session_id`
+			if err := forEachRow(ctx, db, q, func(_ []string, vals []any) error {
+				if sid, _ := vals[0].(string); sid != "" {
+					m[sid] = toInt64(vals[1])
+				}
+
+				return nil
+			}, args...); err != nil {
+				return nil, err
+			}
+		}
+		idx.maxTU[table] = m
+	}
+	if sc.sessionPart != "" {
+		if err := idx.buildSessionPart(ctx, db, sc, versions, chunks); err != nil {
+			return nil, err
+		}
+	}
+
+	return idx, nil
+}
+
+// unchangedCandidates returns the sessions selected by a scan whose row is
+// already synced at their header time_updated — the only sessions needing
+// the child-change pre-check.
+func unchangedCandidates(sessRows []map[string]any, sc *schema, versions map[string]int64) map[string]bool {
+	candidates := map[string]bool{}
+	for _, sr := range sessRows {
+		sid, _ := sr["id"].(string)
+		if sid == "" {
+			continue
+		}
+		if known, ok := versions[record.VersionKey(sc.session, sid)]; ok && toInt64(sr["time_updated"]) <= known {
+			candidates[sid] = true
+		}
+	}
+
+	return candidates
+}
+
+// sessionChunks sorts candidate IDs and splits them into chunks of size.
+func sessionChunks(candidates map[string]bool, size int) [][]string {
+	ids := make([]string, 0, len(candidates))
+	for id := range candidates {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var chunks [][]string
+	for i := 0; i < len(ids); i += size {
+		end := min(i+size, len(ids))
+		chunks = append(chunks, ids[i:end])
+	}
+
+	return chunks
+}
+
+// inPlaceholders renders "?,?,?" and the []any args for a chunk of IDs.
+func inPlaceholders(chunk []string) (string, []any) {
+	args := make([]any, len(chunk))
+	for i, id := range chunk {
+		args[i] = id
+	}
+
+	return strings.Repeat("?,", len(chunk)-1) + "?", args
+}
+
+// buildSessionPart fills maxTU and unemittedPart from streaming passes over
+// session_part restricted to the candidate chunks.
+func (idx *childIndex) buildSessionPart(ctx context.Context, db querier, sc *schema, versions map[string]int64, chunks [][]string) error {
+	if !isSafeIdent(sc.sessionPart) {
+		return fmt.Errorf("unsafe table identifier %q", sc.sessionPart)
+	}
+	m := map[string]int64{}
+	for _, chunk := range chunks {
+		placeholders, args := inPlaceholders(chunk)
+		q := `SELECT session_id, message_id, ordinal, time_updated FROM ` + sc.sessionPart + ` WHERE session_id IN (` + placeholders + `)`
+		if err := forEachRow(ctx, db, q, func(_ []string, vals []any) error {
+			sid, _ := vals[0].(string)
+			if sid == "" {
+				return nil
+			}
+			if tu := toInt64(vals[3]); tu > m[sid] {
+				m[sid] = tu
+			}
+			mid, _ := vals[1].(string)
+			pk := mid + ":" + strconv.FormatInt(toInt64(vals[2]), 10)
+			if _, ok := versions[record.VersionKey(sc.sessionPart, pk)]; !ok {
+				idx.unemittedPart[sid] = true
+			}
+
+			return nil
+		}, args...); err != nil {
+			return err
+		}
+	}
+	idx.maxTU[sc.sessionPart] = m
+
+	return nil
+}
+
+// errStopIteration aborts a forEachRow scan early (scoped unemitted-part
+// probe found its answer).
+var errStopIteration = errors.New("stop iteration")
+
+// changed reports whether the session's children need scanning even though
+// the session row itself is unchanged since the last sync: either a child
+// row's time_updated is newer than the synced session version (child-only
+// update), or a session_part row exists that was never emitted (a session
+// synced before clacks synced session_part, whose parts must still be
+// picked up after upgrading clacks).
+func (idx *childIndex) changed(ctx context.Context, sid string, after int64) (bool, error) {
+	if !idx.scoped {
+		for _, table := range []string{idx.sc.message, idx.sc.part, idx.sc.sessionPart, idx.sc.todo} {
+			if table != "" && idx.maxTU[table][sid] > after {
+				return true, nil
+			}
+		}
+
+		return idx.unemittedPart[sid], nil
+	}
+	// Scoped mode: one indexed MAX probe per child table for this session.
+	for _, table := range []string{idx.sc.message, idx.sc.part, idx.sc.sessionPart, idx.sc.todo} {
 		if table == "" {
 			continue
 		}
@@ -338,7 +643,7 @@ func childrenChanged(ctx context.Context, db *sql.DB, sc *schema, sid string, af
 			return false, fmt.Errorf("unsafe table identifier %q", table)
 		}
 		var maxTU sql.NullInt64
-		err := db.QueryRowContext(ctx, `SELECT MAX(time_updated) FROM `+table+` WHERE session_id=?`, sid).Scan(&maxTU)
+		err := idx.db.QueryRowContext(ctx, `SELECT MAX(time_updated) FROM `+table+` WHERE session_id=?`, sid).Scan(&maxTU)
 		if err != nil {
 			return false, err
 		}
@@ -346,42 +651,33 @@ func childrenChanged(ctx context.Context, db *sql.DB, sc *schema, sid string, af
 			return true, nil
 		}
 	}
-	if sc.sessionPart != "" {
-		unemitted, err := hasUnemittedPart(ctx, db, sc, sid, versions)
-		if err != nil {
-			return false, err
-		}
-		if unemitted {
-			return true, nil
-		}
+	if idx.sc.sessionPart == "" {
+		return false, nil
 	}
-
-	return false, nil
-}
-
-// hasUnemittedPart reports whether the session has a session_part row with
-// no recorded version — i.e. one a previous clacks version never emitted.
-func hasUnemittedPart(ctx context.Context, db *sql.DB, sc *schema, sid string, versions map[string]int64) (bool, error) {
-	if !isSafeIdent(sc.sessionPart) {
-		return false, fmt.Errorf("unsafe table identifier %q", sc.sessionPart)
+	if !isSafeIdent(idx.sc.sessionPart) {
+		return false, fmt.Errorf("unsafe table identifier %q", idx.sc.sessionPart)
 	}
-	rows, err := queryRows(ctx, db, `SELECT message_id, ordinal FROM `+sc.sessionPart+` WHERE session_id=?`, sid)
-	if err != nil {
+	found := false
+	err := forEachRow(ctx, idx.db, `SELECT message_id, ordinal FROM `+idx.sc.sessionPart+` WHERE session_id=?`, func(_ []string, vals []any) error {
+		mid, _ := vals[0].(string)
+		pk := mid + ":" + strconv.FormatInt(toInt64(vals[1]), 10)
+		if _, ok := idx.versions[record.VersionKey(idx.sc.sessionPart, pk)]; !ok {
+			found = true
+
+			return errStopIteration
+		}
+
+		return nil
+	}, sid)
+	if err != nil && !errors.Is(err, errStopIteration) {
 		return false, err
 	}
-	for _, r := range rows {
-		mid, _ := r["message_id"].(string)
-		pk := fmt.Sprintf("%s:%d", mid, toInt64(r["ordinal"]))
-		if _, ok := versions[record.VersionKey(sc.sessionPart, pk)]; !ok {
-			return true, nil
-		}
-	}
 
-	return false, nil
+	return found, nil
 }
 
 // rowExists reports whether a row with the table's primary key still exists.
-func rowExists(ctx context.Context, db *sql.DB, table, pk string) (bool, error) {
+func rowExists(ctx context.Context, db querier, table, pk string) (bool, error) {
 	if !isSafeIdent(table) {
 		return false, fmt.Errorf("unsafe table identifier %q", table)
 	}
@@ -404,11 +700,23 @@ func (s *Source) Scan(ctx context.Context, versions map[string]int64) ([]record.
 	if err := s.checkDB(); err != nil {
 		return nil, err
 	}
-	db, err := openRO(ctx, s.DBPath)
+	gdb, err := openRO(ctx, s.DBPath)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer gdb.Close()
+	// One read transaction for the whole scan: every read below sees the
+	// same WAL snapshot, so a session update or child commit landing
+	// mid-scan cannot split a session row from its children (or hide a
+	// session-only update) within this scan. It is picked up reliably by
+	// the next scan regardless, since `since` is a fixed filter and row
+	// versions advance per row.
+	tx, err := gdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	db := tx
 	sc, err := resolveSchema(ctx, db, s.DBPath)
 	if err != nil {
 		return nil, err
@@ -423,15 +731,14 @@ func (s *Source) Scan(ctx context.Context, versions map[string]int64) ([]record.
 	if err != nil {
 		return nil, err
 	}
-	// Session id set for delete detection.
-	allSess, err := queryRows(ctx, db, `SELECT id FROM `+sc.session)
-	if err != nil {
-		return nil, err
-	}
+	// Session id set for delete detection. Only built when deletes
+	// propagate (off by default): previously every scan materialised
+	// every session id as a row map even though nothing read it.
 	liveSessions := map[string]bool{}
-	for _, r := range allSess {
-		if id, _ := r["id"].(string); id != "" {
-			liveSessions[id] = true
+	if s.PropagateDeletes {
+		liveSessions, err = liveSessionIDs(ctx, db, sc)
+		if err != nil {
+			return nil, err
 		}
 	}
 	seenProjects := map[string]bool{}
@@ -449,6 +756,42 @@ func (s *Source) Scan(ctx context.Context, versions map[string]int64) ([]record.
 		}
 		out = append(out, ch)
 	}
+	emitChild := func(ch record.Change) { out = append(out, ch) }
+
+	// Include the project row the first time a session in that project is seen.
+	emitProject := func(projID string) error {
+		if projID == "" || seenProjects[projID] {
+			return nil
+		}
+		seenProjects[projID] = true
+		if _, ok := versions[record.VersionKey("project", projID)]; ok {
+			return nil
+		}
+		prows, err := queryRows(ctx, db, `SELECT * FROM project WHERE id=?`, projID)
+		if err != nil {
+			return err
+		}
+		for _, pr := range prows {
+			emitIfNew("project", pr)
+		}
+
+		return nil
+	}
+
+	// Built lazily on the first unchanged session that needs the
+	// child-change pre-check; a cold scan never pays for it.
+	var childIdx *childIndex
+	getChildIdx := func() (*childIndex, error) {
+		if childIdx == nil {
+			var err error
+			childIdx, err = buildChildIndex(ctx, db, sc, versions, unchangedCandidates(sessRows, sc, versions))
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		return childIdx, nil
+	}
 
 	for _, sr := range sessRows {
 		select {
@@ -462,40 +805,49 @@ func (s *Source) Scan(ctx context.Context, versions map[string]int64) ([]record.
 		}
 		knownSess, sessKnown := versions[record.VersionKey(sc.session, sid)]
 		sessTU := toInt64(sr["time_updated"])
-		full, err := queryRows(ctx, db, `SELECT * FROM `+sc.session+` WHERE id=?`, sid)
-		if err != nil || len(full) == 0 {
-			continue
-		}
-		projID, _ := full[0]["project_id"].(string)
-		// Include the project row the first time a session in that project is seen.
-		if projID != "" && !seenProjects[projID] {
-			seenProjects[projID] = true
-			if _, ok := versions[record.VersionKey("project", projID)]; !ok {
-				prows, err := queryRows(ctx, db, `SELECT * FROM project WHERE id=?`, projID)
-				if err != nil {
-					return nil, err
-				}
-				for _, pr := range prows {
-					emitIfNew("project", pr)
-				}
-			}
+		projID, _ := sr["project_id"].(string)
+		if err := emitProject(projID); err != nil {
+			return nil, err
 		}
 		if sessKnown && sessTU <= knownSess {
 			// The session row is unchanged, but a child row (e.g. a
 			// session_part) may have been updated without the session's
 			// time_updated advancing, or parts synced before clacks
-			// handled session_part were never emitted. Only skip the
-			// child scan when neither applies.
-			changed, err := childrenChanged(ctx, db, sc, sid, knownSess, versions)
+			// handled session_part were never emitted. Only scan the
+			// children when either applies. The session row itself
+			// would be skipped by emitIfNew, so its full row is not
+			// fetched (previously one SELECT * per unchanged session).
+			ci, err := getChildIdx()
+			if err != nil {
+				return nil, err
+			}
+			changed, err := ci.changed(ctx, sid, knownSess)
 			if err != nil {
 				return nil, err
 			}
 			if !changed {
 				continue
 			}
+			if err := scanChildren(ctx, db, sc, sid, since, versions, s.Version, emitChild); err != nil {
+				return nil, err
+			}
+
+			continue
+		}
+		full, err := queryRows(ctx, db, `SELECT * FROM `+sc.session+` WHERE id=?`, sid)
+		if err != nil || len(full) == 0 {
+			continue
+		}
+		// Emit the project of the row actually being emitted (the header
+		// emit above covers unchanged sessions; this covers a project
+		// move visible in the full row).
+		if fullProjID, _ := full[0]["project_id"].(string); fullProjID != "" {
+			if err := emitProject(fullProjID); err != nil {
+				return nil, err
+			}
 		}
 		emitIfNew(sc.session, full[0])
-		if err := scanChildren(ctx, db, sc, emitIfNew, sid); err != nil {
+		if err := scanChildren(ctx, db, sc, sid, since, versions, s.Version, emitChild); err != nil {
 			return nil, err
 		}
 	}
@@ -509,29 +861,50 @@ func (s *Source) Scan(ctx context.Context, versions map[string]int64) ([]record.
 		out = append(out, dels...)
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		oi, oj := tableOrder(sc, out[i].Table), tableOrder(sc, out[j].Table)
-		if oi != oj {
-			return oi < oj
-		}
-		if out[i].TimeUpdated != out[j].TimeUpdated {
-			return out[i].TimeUpdated < out[j].TimeUpdated
-		}
-
-		return out[i].PK < out[j].PK
-	})
+	sortChanges(out, sc)
 
 	return out, nil
 }
 
-func tableOrder(sc *schema, t string) int {
-	for i, n := range sc.tables {
-		if n == t {
-			return i
+// liveSessionIDs streams every session ID in the snapshot into a set.
+func liveSessionIDs(ctx context.Context, db querier, sc *schema) (map[string]bool, error) {
+	live := map[string]bool{}
+	err := forEachRow(ctx, db, `SELECT id FROM `+sc.session, func(_ []string, vals []any) error {
+		if id, _ := vals[0].(string); id != "" {
+			live[id] = true
 		}
-	}
 
-	return len(sc.tables)
+		return nil
+	})
+
+	return live, err
+}
+
+// sortChanges orders changes parents-first (schema table order), then by
+// time_updated, then PK.
+func sortChanges(out []record.Change, sc *schema) {
+	rank := make(map[string]int, len(sc.tables))
+	for i, t := range sc.tables {
+		rank[t] = i
+	}
+	slices.SortFunc(out, func(a, b record.Change) int {
+		oi, ok := rank[a.Table]
+		if !ok {
+			oi = len(sc.tables)
+		}
+		oj, ok := rank[b.Table]
+		if !ok {
+			oj = len(sc.tables)
+		}
+		if oi != oj {
+			return cmp.Compare(oi, oj)
+		}
+		if a.TimeUpdated != b.TimeUpdated {
+			return cmp.Compare(a.TimeUpdated, b.TimeUpdated)
+		}
+
+		return cmp.Compare(a.PK, b.PK)
+	})
 }
 
 // columnInfo describes one local table column.
@@ -542,7 +915,7 @@ type columnInfo struct {
 	pk         bool
 }
 
-func tableInfo(ctx context.Context, db *sql.DB, table string) (map[string]columnInfo, error) {
+func tableInfo(ctx context.Context, db querier, table string) (map[string]columnInfo, error) {
 	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
 		return nil, err
@@ -617,6 +990,9 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 	}
 
 	infos := map[string]map[string]columnInfo{}
+	// NOT NULL columns without a default, per table, resolved once instead
+	// of ranging the whole column-info map for every change.
+	required := map[string][]string{}
 	for _, t := range sc.tables {
 		info, err := tableInfo(ctx, db, t)
 		if err != nil {
@@ -626,24 +1002,31 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 			return fmt.Errorf("opencode table %q missing locally", t)
 		}
 		infos[t] = info
+		for name, ci := range info {
+			if ci.notNull && !ci.hasDefault && !ci.pk {
+				required[t] = append(required[t], name)
+			}
+		}
 	}
 
 	// Order: parents first; tombstones (session deletes) last.
-	ordered := append([]record.Change{}, changes...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		var ti, tj int
-		if ordered[i].Tombstone {
-			ti = len(sc.tables) + 1
-		} else {
-			ti = tableOrder(sc, ordered[i].Table)
+	rank := make(map[string]int, len(sc.tables))
+	for i, t := range sc.tables {
+		rank[t] = i
+	}
+	rankOf := func(ch record.Change) int {
+		if ch.Tombstone {
+			return len(sc.tables) + 1
 		}
-		if ordered[j].Tombstone {
-			tj = len(sc.tables) + 1
-		} else {
-			tj = tableOrder(sc, ordered[j].Table)
+		if r, ok := rank[ch.Table]; ok {
+			return r
 		}
 
-		return ti < tj
+		return len(sc.tables)
+	}
+	ordered := append([]record.Change{}, changes...)
+	slices.SortStableFunc(ordered, func(a, b record.Change) int {
+		return cmp.Compare(rankOf(a), rankOf(b))
 	})
 
 	tx, err := db.BeginTx(ctx, nil)
@@ -651,6 +1034,19 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Prepared-statement caches for this Apply's transaction: upsert's
+	// newer-wins SELECT and INSERT are re-prepared per row otherwise.
+	// (modernc.org/sqlite parses the SQL on every Exec.)
+	upsertCache := newUpsertCache()
+	defer upsertCache.close()
+	// Row versions to echo-suppress, flushed in one transaction on the
+	// clacks store after this transaction commits — previously one
+	// autocommit on that store per applied change.
+	applied := make([]record.RowVersionEntry, 0, len(changes))
+	// Existing local worktree per project id ("" = none found), so a
+	// batch touching many sessions of one project queries once.
+	projectWorktree := map[string]string{}
 
 	skipped := map[string]bool{}
 	warnSkip := func(table string) {
@@ -678,7 +1074,7 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 			if err := s.applyTombstone(ctx, tx, sc, ch); err != nil {
 				return err
 			}
-			s.markApplied(ctx, ch)
+			applied = append(applied, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
 
 			continue
 		}
@@ -699,49 +1095,106 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 		}
 		// NOT NULL without default must be present.
 		skip := false
-		for name, ci := range info {
-			if ci.notNull && !ci.hasDefault && !ci.pk {
-				if v, ok := cols[name]; !ok || v == nil {
-					s.Warns = append(s.Warns, fmt.Sprintf("skip %s %s: missing NOT NULL %s", ch.Table, ch.PK, name))
-					skip = true
+		for _, name := range required[ch.Table] {
+			if v, ok := cols[name]; !ok || v == nil {
+				s.Warns = append(s.Warns, fmt.Sprintf("skip %s %s: missing NOT NULL %s", ch.Table, ch.PK, name))
+				skip = true
 
-					break
-				}
+				break
 			}
 		}
 		if skip {
 			continue
 		}
-		s.rewriteRowPaths(ctx, tx, sc, ch.Table, cols)
-		if err := upsert(ctx, tx, ch.Table, ch.PK, ch.TimeUpdated, cols, info); err != nil {
+		s.rewriteRowPaths(ctx, tx, sc, ch.Table, cols, projectWorktree)
+		if err := upsert(ctx, tx, ch.Table, ch.PK, ch.TimeUpdated, cols, info, upsertCache); err != nil {
 			return fmt.Errorf("upsert %s %s: %w", ch.Table, ch.PK, err)
 		}
-		s.markApplied(ctx, ch)
+		applied = append(applied, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// Echo suppression after the rows are durable: if this flush fails the
+	// caller sees an error and the next sync re-applies idempotently,
+	// whereas marking before commit could suppress rows that never landed.
+	if s.Store != nil {
+		if err := s.Store.SetRowVersions(ctx, applied); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// upsertCache holds prepared statements for one Apply transaction. The
+// newer-wins SELECT depends only on the table; the INSERT depends on the
+// table and sorted column set, which is almost always identical per table.
+type upsertCache struct {
+	selByTable map[string]*sql.Stmt
+	insByShape map[string]*sql.Stmt
+}
+
+func newUpsertCache() *upsertCache {
+	return &upsertCache{selByTable: map[string]*sql.Stmt{}, insByShape: map[string]*sql.Stmt{}}
+}
+
+func (c *upsertCache) close() {
+	for _, s := range c.selByTable {
+		_ = s.Close()
+	}
+	for _, s := range c.insByShape {
+		_ = s.Close()
+	}
+}
+
+// newerRowExists reports whether the stored row is at least as new as tu
+// (so upsert should skip), stamping cols' time_updated when proceeding.
+// Skipped entirely when tu == 0 or the table has no time_updated column:
+// in both cases the old code's SELECT could not cause a skip either, so it
+// was pure overhead for those changes.
+func newerRowExists(ctx context.Context, tx *sql.Tx, table string, pkCols []string, pkVals []any, tu int64, cols map[string]any, info map[string]columnInfo, cache *upsertCache) (bool, error) {
+	if tu == 0 {
+		return false, nil
+	}
+	if _, ok := info["time_updated"]; !ok {
+		return false, nil
+	}
+	stmt, ok := cache.selByTable[table]
+	if !ok {
+		set := make([]string, len(pkCols))
+		for i, c := range pkCols {
+			set[i] = c + "=?"
+		}
+		var err error
+		stmt, err = tx.PrepareContext(ctx, fmt.Sprintf(`SELECT time_updated FROM %s WHERE %s`, table, strings.Join(set, " AND ")))
+		if err != nil {
+			return false, err
+		}
+		cache.selByTable[table] = stmt
+	}
+	var existingTU sql.NullInt64
+	if err := stmt.QueryRowContext(ctx, pkVals...).Scan(&existingTU); err == nil && existingTU.Valid && existingTU.Int64 >= tu {
+		return true, nil
+	}
+	cols["time_updated"] = tu
+
+	return false, nil
 }
 
 // upsert writes a row; the newer time_updated wins.
-func upsert(ctx context.Context, tx *sql.Tx, table, pk string, tu int64, cols map[string]any, info map[string]columnInfo) error {
+func upsert(ctx context.Context, tx *sql.Tx, table, pk string, tu int64, cols map[string]any, info map[string]columnInfo, cache *upsertCache) error {
 	pkCols, pkVals, err := pkColumns(table, pk, cols)
 	if err != nil {
 		return err
 	}
-	// Newer-wins check.
-	set := make([]string, len(pkCols))
-	for i, c := range pkCols {
-		set[i] = c + "=?"
+	skip, err := newerRowExists(ctx, tx, table, pkCols, pkVals, tu, cols, info, cache)
+	if err != nil {
+		return err
 	}
-	where := strings.Join(set, " AND ")
-	var existingTU sql.NullInt64
-	qerr := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT time_updated FROM %s WHERE %s`, table, where), pkVals...).Scan(&existingTU)
-	_ = qerr
-	if existingTU.Valid && existingTU.Int64 >= tu && tu != 0 {
+	if skip {
 		return nil
-	}
-	if _, ok := info["time_updated"]; ok && tu != 0 {
-		cols["time_updated"] = tu
 	}
 	names := make([]string, 0, len(cols))
 	for k := range cols {
@@ -760,33 +1213,38 @@ func upsert(ctx context.Context, tx *sql.Tx, table, pk string, tu int64, cols ma
 	if !isSafeIdent(table) {
 		return fmt.Errorf("unsafe table identifier %q", table)
 	}
-	placeholders := make([]string, len(names))
 	vals := make([]any, len(names))
 	for i, n := range names {
-		placeholders[i] = "?"
 		vals[i] = normalize(cols[n])
 	}
-	conflict := "(" + strings.Join(pkCols, ", ") + ")"
-	updates := make([]string, 0, len(names))
-	for _, n := range names {
-		isPK := false
-		for _, p := range pkCols {
-			if p == n {
-				isPK = true
+	shape := table + "\x00" + strings.Join(names, ",")
+	stmt, ok := cache.insByShape[shape]
+	if !ok {
+		placeholders := make([]string, len(names))
+		for i := range names {
+			placeholders[i] = "?"
+		}
+		conflict := "(" + strings.Join(pkCols, ", ") + ")"
+		updates := make([]string, 0, len(names))
+		for _, n := range names {
+			if !slices.Contains(pkCols, n) {
+				updates = append(updates, fmt.Sprintf("%s=excluded.%s", n, n))
 			}
 		}
-		if !isPK {
-			updates = append(updates, fmt.Sprintf("%s=excluded.%s", n, n))
+		var q string
+		if len(updates) == 0 {
+			q = fmt.Sprintf("INSERT OR IGNORE INTO %s(%s) VALUES(%s)", table, strings.Join(names, ", "), strings.Join(placeholders, ", "))
+		} else {
+			q = fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s) ON CONFLICT%s DO UPDATE SET %s",
+				table, strings.Join(names, ", "), strings.Join(placeholders, ", "), conflict, strings.Join(updates, ", "))
 		}
+		stmt, err = tx.PrepareContext(ctx, q)
+		if err != nil {
+			return err
+		}
+		cache.insByShape[shape] = stmt
 	}
-	var q string
-	if len(updates) == 0 {
-		q = fmt.Sprintf("INSERT OR IGNORE INTO %s(%s) VALUES(%s)", table, strings.Join(names, ", "), strings.Join(placeholders, ", "))
-	} else {
-		q = fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s) ON CONFLICT%s DO UPDATE SET %s",
-			table, strings.Join(names, ", "), strings.Join(placeholders, ", "), conflict, strings.Join(updates, ", "))
-	}
-	_, err = tx.ExecContext(ctx, q, vals...)
+	_, err = stmt.ExecContext(ctx, vals...)
 
 	return err
 }
@@ -821,8 +1279,7 @@ func pkColumns(table, pk string, cols map[string]any) ([]string, []any, error) {
 			return nil, nil, fmt.Errorf("bad todo pk %q", pk)
 		}
 		cols["session_id"] = sid
-		var n int
-		_, err := fmt.Sscan(pos, &n)
+		n, err := strconv.Atoi(pos)
 		if err != nil {
 			return nil, nil, fmt.Errorf("bad todo pk %q", pk)
 		}
@@ -835,8 +1292,7 @@ func pkColumns(table, pk string, cols map[string]any) ([]string, []any, error) {
 			return nil, nil, fmt.Errorf("bad session_part pk %q", pk)
 		}
 		cols["message_id"] = mid
-		var n int
-		_, err := fmt.Sscan(ord, &n)
+		n, err := strconv.Atoi(ord)
 		if err != nil {
 			return nil, nil, fmt.Errorf("bad session_part pk %q", pk)
 		}
@@ -911,7 +1367,7 @@ func (s *Source) deferSessionPart(sc *schema, ch record.Change) {
 // locally: deleted sessions, and children deleted while their parent
 // remains (without a tombstone peers would keep the deleted row forever;
 // deleting a session cascades, but a lone part/message delete does not).
-func (s *Source) deleteChanges(ctx context.Context, db *sql.DB, sc *schema, versions map[string]int64, liveSessions map[string]bool) ([]record.Change, error) {
+func (s *Source) deleteChanges(ctx context.Context, db querier, sc *schema, versions map[string]int64, liveSessions map[string]bool) ([]record.Change, error) {
 	var out []record.Change
 	for key := range versions {
 		parts := strings.SplitN(key, "\x00", 2)
@@ -962,12 +1418,6 @@ func (s *Source) checkDB() error {
 	return nil
 }
 
-func (s *Source) markApplied(ctx context.Context, ch record.Change) {
-	if s.Store != nil {
-		_ = s.Store.SetRowVersion(ctx, ch.Table, ch.PK, ch.TimeUpdated)
-	}
-}
-
 func (s *Source) applyTombstone(ctx context.Context, tx *sql.Tx, sc *schema, ch record.Change) error {
 	del := func(q string, args ...any) error {
 		_, err := tx.ExecContext(ctx, q, args...)
@@ -1002,7 +1452,7 @@ func (s *Source) applyTombstone(ctx context.Context, tx *sql.Tx, sc *schema, ch 
 
 // rewriteRowPaths maps session.directory / project.worktree to local paths.
 // A project that already exists locally keeps its local worktree.
-func (s *Source) rewriteRowPaths(ctx context.Context, tx *sql.Tx, sc *schema, table string, cols map[string]any) {
+func (s *Source) rewriteRowPaths(ctx context.Context, tx *sql.Tx, sc *schema, table string, cols map[string]any, projectWorktree map[string]string) {
 	switch table {
 	case sc.session:
 		if d, ok := cols["directory"].(string); ok && d != "" {
@@ -1011,9 +1461,7 @@ func (s *Source) rewriteRowPaths(ctx context.Context, tx *sql.Tx, sc *schema, ta
 	case "project":
 		id, _ := cols["id"].(string)
 		if id != "" {
-			var existing string
-			err := tx.QueryRowContext(ctx, `SELECT worktree FROM project WHERE id=?`, id).Scan(&existing)
-			if err == nil && existing != "" {
+			if existing := s.localWorktree(ctx, tx, id, projectWorktree); existing != "" {
 				cols["worktree"] = existing
 
 				return
@@ -1023,4 +1471,25 @@ func (s *Source) rewriteRowPaths(ctx context.Context, tx *sql.Tx, sc *schema, ta
 			cols["worktree"] = s.RewritePath(w)
 		}
 	}
+}
+
+// localWorktree returns the already-local worktree for a project, or "".
+// Only a found worktree is cached: caching "" for a project this Apply is
+// about to insert would let a later change for the same project reuse the
+// stale empty value and overwrite the just-inserted local worktree with
+// the remote path. An uncached miss re-queries inside the transaction and
+// sees the earlier insert.
+func (s *Source) localWorktree(ctx context.Context, tx *sql.Tx, id string, cache map[string]string) string {
+	if existing, ok := cache[id]; ok {
+		return existing
+	}
+	var existing string
+	if err := tx.QueryRowContext(ctx, `SELECT worktree FROM project WHERE id=?`, id).Scan(&existing); err != nil {
+		return ""
+	}
+	if existing != "" {
+		cache[id] = existing
+	}
+
+	return existing
 }

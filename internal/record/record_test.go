@@ -212,3 +212,85 @@ func TestStoreRoundTrip(t *testing.T) {
 		t.Fatalf("cursor=%d", cur)
 	}
 }
+
+func TestAppendInsertedReportsConflict(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir()+"/c.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rec := &Record{ID: "r1", Host: "h1", Tag: "opencode", Idx: 0, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}
+	inserted, err := s.AppendInserted(ctx, rec)
+	if err != nil || !inserted {
+		t.Fatalf("first insert: inserted=%v err=%v", inserted, err)
+	}
+	// Same (host, tag, idx) under a different id conflicts and is dropped;
+	// the scan path relies on seeing this to retry allocation.
+	other := &Record{ID: "r2", Host: "h1", Tag: "opencode", Idx: 0, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}
+	inserted, err = s.AppendInserted(ctx, other)
+	if err != nil || inserted {
+		t.Fatalf("conflicting insert: inserted=%v err=%v", inserted, err)
+	}
+	inserted, err = s.AppendInserted(ctx, rec)
+	if err != nil || inserted {
+		t.Fatalf("duplicate insert: inserted=%v err=%v", inserted, err)
+	}
+}
+
+func TestContiguousStart(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir()+"/c.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	mk := func(id string, idx uint64) *Record {
+		return &Record{ID: id, Host: "h1", Tag: "opencode", Idx: idx, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}
+	}
+	if got, err := s.ContiguousStart(ctx, "h1", "opencode"); err != nil || got != 0 {
+		t.Fatalf("empty: got %d err %v, want 0", got, err)
+	}
+	// Gap at 0: nothing is contiguous yet.
+	_ = s.Append(ctx, mk("r1", 1))
+	if got, _ := s.ContiguousStart(ctx, "h1", "opencode"); got != 0 {
+		t.Fatalf("gap at 0: got %d, want 0", got)
+	}
+	_ = s.Append(ctx, mk("r0", 0))
+	if got, _ := s.ContiguousStart(ctx, "h1", "opencode"); got != 2 {
+		t.Fatalf("0,1: got %d, want 2", got)
+	}
+	// A later page committing first must not move the resume point past
+	// the gap at 2.
+	_ = s.Append(ctx, mk("r3", 3))
+	if got, _ := s.ContiguousStart(ctx, "h1", "opencode"); got != 2 {
+		t.Fatalf("gap at 2: got %d, want 2", got)
+	}
+}
+
+func TestAppendWithRowVersionsAtomicOnConflict(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir()+"/c.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rec := &Record{ID: "r1", Host: "h1", Tag: "opencode", Idx: 0, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}
+	entries := []RowVersionEntry{{Table: "session", PK: "s1", TimeUpdated: 42}}
+	if err := s.AppendWithRowVersions(ctx, rec, entries); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := s.RowVersion(ctx, "session", "s1"); v != 42 {
+		t.Fatalf("row version = %d, want 42", v)
+	}
+	// A conflicting record (same idx, different id) must store neither the
+	// record nor its row versions.
+	other := &Record{ID: "r2", Host: "h1", Tag: "opencode", Idx: 0, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")}
+	err = s.AppendWithRowVersions(ctx, other, []RowVersionEntry{{Table: "session", PK: "s2", TimeUpdated: 7}})
+	if err == nil {
+		t.Fatal("expected conflict error")
+	}
+	if v, _ := s.RowVersion(ctx, "session", "s2"); v != 0 {
+		t.Fatalf("conflicting batch leaked row version s2=%d", v)
+	}
+}

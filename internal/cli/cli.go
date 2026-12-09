@@ -403,15 +403,26 @@ func daemonCmd() *cobra.Command {
 			defer func() { _ = store.Close() }()
 			interval := cfg.SyncFrequencyDuration()
 			slog.Info("daemon started", slog.Duration("interval", interval))
+			// Build the session (and its HTTP client/connection pool) once.
+			// Rebuilding per iteration discarded the pool every sync —
+			// a fresh TLS handshake to the server each time — and, for
+			// --insecure, cloned a new transport per iteration.
+			sess := buildSession(cfg, key, store)
 			for {
-				sess := buildSession(cfg, key, store)
 				start := time.Now()
 				if err := sess.Sync(ctx); err != nil {
 					slog.Error("sync failed", slog.Any("error", err))
 				} else {
 					slog.Info("sync complete", slog.Duration("took", time.Since(start)))
 				}
-				time.Sleep(interval)
+				timer := time.NewTimer(interval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+
+					return
+				case <-timer.C:
+				}
 			}
 		}}
 	cmd.AddCommand(daemonInstallCmd(), daemonUninstallCmd())

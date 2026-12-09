@@ -50,7 +50,13 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"); err != nil {
+	// synchronous=FULL (stated explicitly): authentication state lives
+	// here — tokens and password hashes — and a committed logout or
+	// password change must survive power loss. NORMAL would let recovery
+	// roll such a commit back, resurrecting a revoked token. The local
+	// record store can use NORMAL because its records are re-syncable
+	// from peers; this store is the only copy of credentials.
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"); err != nil {
 		_ = db.Close()
 
 		return nil, err

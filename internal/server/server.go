@@ -29,6 +29,7 @@ func New(store *Store) *Server {
 	s.mux.HandleFunc("GET /api/v0/record", s.withAuth(s.handleStatus))
 	s.mux.HandleFunc("POST /api/v0/record", s.withAuth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/v0/record/next", s.withAuth(s.handleNext))
+	s.mux.HandleFunc("GET /api/v0/record/nextidx", s.withAuth(s.handleNextIndex))
 	s.mux.HandleFunc("GET /api/v0/me", s.withAuth(s.handleMe))
 	s.mux.HandleFunc("POST /api/v0/password", s.withAuth(s.handleChangePassword))
 	s.mux.HandleFunc("POST /api/v0/logout", s.withAuth(s.handleLogout))
@@ -143,21 +144,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"token": tok})
 }
 
-func (s *Server) username(r *http.Request) (string, bool) {
-	v, ok := r.Context().Value(ctxUserKey{}).(string)
+func (s *Server) username(r *http.Request) string {
+	v, _ := r.Context().Value(ctxAuthKey{}).(authInfo)
 
-	return v, ok
+	return v.user
 }
 
 // token returns the bearer token that authenticated the request.
-func (s *Server) token(r *http.Request) (string, bool) {
-	v, ok := r.Context().Value(ctxTokenKey{}).(string)
+func (s *Server) token(r *http.Request) string {
+	v, _ := r.Context().Value(ctxAuthKey{}).(authInfo)
 
-	return v, ok
+	return v.token
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	st := record.Status{}
 	rows, err := s.store.db.QueryContext(r.Context(), `SELECT host, tag, MAX(idx) FROM records WHERE owner=? GROUP BY host, tag`, user)
 	if err != nil {
@@ -193,7 +194,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	var recs []*record.Record
 	if err := json.NewDecoder(r.Body).Decode(&recs); err != nil {
 		writeErr(w, 400, "bad records")
@@ -207,17 +208,25 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	// One prepared statement for the whole batch instead of re-parsing the
+	// INSERT per record.
+	stmt, err := tx.PrepareContext(r.Context(),
+		`INSERT OR IGNORE INTO records(id, owner, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		writeErr(w, 500, "db error")
+
+		return
+	}
+	defer func() { _ = stmt.Close() }()
 	for _, rec := range recs {
 		if rec.ID == "" || rec.Host == "" || rec.Tag == "" {
 			writeErr(w, 400, "record missing id/host/tag")
 
 			return
 		}
-		_, err := tx.ExecContext(r.Context(),
-			`INSERT OR IGNORE INTO records(id, owner, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?,?)`,
+		if _, err := stmt.ExecContext(r.Context(),
 			rec.ID, user, rec.Host, rec.Tag, rec.Idx, rec.Version, rec.Timestamp, rec.Nonce, rec.Data,
-		)
-		if err != nil {
+		); err != nil {
 			writeErr(w, 500, "db error")
 
 			return
@@ -235,7 +244,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	q := r.URL.Query()
 	host, tag := q.Get("host"), q.Get("tag")
 	if host == "" || tag == "" {
@@ -263,17 +272,37 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		}
 		count = n
 	}
-	rows, err := s.store.db.QueryContext(r.Context(),
-		`SELECT id, host, tag, idx, version, timestamp, nonce, data FROM records WHERE owner=? AND host=? AND tag=? AND idx>=? ORDER BY idx ASC LIMIT ?`,
-		user, host, tag, start, count,
-	)
+	// Optional exclusive upper bound: lets a worker claim an index interval
+	// without spilling into the next worker's range when indices are sparse.
+	end := uint64(0)
+	hasEnd := false
+	if v := q.Get("end"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || n <= start {
+			writeErr(w, 400, "bad end")
+
+			return
+		}
+		end, hasEnd = n, true
+	}
+	query := `SELECT id, host, tag, idx, version, timestamp, nonce, data FROM records WHERE owner=? AND host=? AND tag=? AND idx>=?`
+	args := []any{user, host, tag, start}
+	if hasEnd {
+		query += ` AND idx<?`
+		args = append(args, end)
+	}
+	query += ` ORDER BY idx ASC LIMIT ?`
+	args = append(args, count)
+	rows, err := s.store.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		writeErr(w, 500, "db error")
 
 		return
 	}
 	defer func() { _ = rows.Close() }()
-	out := []*record.Record{}
+	// count is validated to <= 1000 above; keep the capacity hint modest
+	// regardless so allocation size never depends on request input alone.
+	out := make([]*record.Record, 0, min(count, 128))
 	for rows.Next() {
 		rec := &record.Record{}
 		if err := rows.Scan(&rec.ID, &rec.Host, &rec.Tag, &rec.Idx, &rec.Version, &rec.Timestamp, &rec.Nonce, &rec.Data); err != nil {
@@ -291,8 +320,47 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// handleNextIndex returns the smallest idx >= from for a series, or
+// {"idx":null} when there is none. Download workers use it to jump over
+// long empty ranges in sparse series instead of probing every page.
+func (s *Server) handleNextIndex(w http.ResponseWriter, r *http.Request) {
+	user := s.username(r)
+	q := r.URL.Query()
+	host, tag := q.Get("host"), q.Get("tag")
+	if host == "" || tag == "" {
+		writeErr(w, 400, "host and tag required")
+
+		return
+	}
+	from := uint64(0)
+	if v := q.Get("from"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			writeErr(w, 400, "bad from")
+
+			return
+		}
+		from = n
+	}
+	var v sql.NullInt64
+	err := s.store.db.QueryRowContext(r.Context(),
+		`SELECT MIN(idx) FROM records WHERE owner=? AND host=? AND tag=? AND idx>=?`,
+		user, host, tag, from).Scan(&v)
+	if err != nil {
+		writeErr(w, 500, "db error")
+
+		return
+	}
+	if !v.Valid || v.Int64 < 0 {
+		writeJSON(w, 200, map[string]any{"idx": nil})
+
+		return
+	}
+	writeJSON(w, 200, map[string]any{"idx": uint64(v.Int64)})
+}
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	writeJSON(w, 200, map[string]string{"username": user})
 }
 
@@ -301,8 +369,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 // credential can be cut off in one step; the token making the request stays
 // valid.
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
-	tok, _ := s.token(r)
+	user := s.username(r)
+	tok := s.token(r)
 	var c struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -353,8 +421,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 // actually invalidates the credential on the server rather than only on the
 // client that happened to clear it.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
-	tok, _ := s.token(r)
+	user := s.username(r)
+	tok := s.token(r)
 	if _, err := s.store.db.ExecContext(r.Context(), `DELETE FROM tokens WHERE token=? AND username=?`, tok, user); err != nil {
 		writeErr(w, 500, "db error")
 
@@ -365,7 +433,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWipe(w http.ResponseWriter, r *http.Request) {
-	user, _ := s.username(r)
+	user := s.username(r)
 	if _, err := s.store.db.ExecContext(r.Context(), `DELETE FROM records WHERE owner=?`, user); err != nil {
 		writeErr(w, 500, "db error")
 

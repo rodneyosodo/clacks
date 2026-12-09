@@ -3,6 +3,7 @@ package record
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -57,7 +58,14 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;"); err != nil {
+	// synchronous=FULL (stated explicitly): a committed record must
+	// stay committed. With NORMAL, a power loss could roll back a record
+	// that was already uploaded; the freed index would then be reused
+	// for newer data, the server would ignore the conflicting upload,
+	// and the row versions would suppress the newer data forever.
+	// Batching means few transactions per sync, so the per-commit fsync
+	// costs little now.
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000;"); err != nil {
 		_ = db.Close()
 
 		return nil, err
@@ -109,12 +117,130 @@ func (s *Store) NextIdx(ctx context.Context, host, tag string) (uint64, error) {
 
 // Append inserts a record; duplicates by id are ignored.
 func (s *Store) Append(ctx context.Context, r *Record) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.AppendInserted(ctx, r)
+
+	return err
+}
+
+// AppendInserted inserts a record and reports whether it was actually
+// stored. INSERT OR IGNORE silently drops a record whose (host, tag, idx)
+// is already taken by a different id — the scan path must notice, because
+// treating a dropped record as synced would lose its changes forever.
+func (s *Store) AppendInserted(ctx context.Context, r *Record) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO records(id, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?)`,
 		r.ID, r.Host, r.Tag, r.Idx, r.Version, r.Timestamp, r.Nonce, r.Data,
 	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
 
-	return err
+	return n > 0, err
+}
+
+// ContiguousStart returns the first index missing from a series: the
+// highest contiguous run starting at 0, plus one. Download resume uses it
+// instead of max+1 so a page that failed while a later page committed
+// (concurrent download workers commit out of order) is re-fetched rather
+// than skipped forever.
+func (s *Store) ContiguousStart(ctx context.Context, host, tag string) (uint64, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT idx FROM records WHERE host=? AND tag=? ORDER BY idx ASC`, host, tag)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var expected uint64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return 0, err
+		}
+		idx, err := toIdx(v)
+		if err != nil || idx != expected {
+			break
+		}
+		expected++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	return expected, nil
+}
+
+// ErrRecordConflict reports that a record's (host, tag, idx) is already
+// taken by a different record, so AppendWithRowVersions stored nothing.
+var ErrRecordConflict = errors.New("clacks: record index already taken")
+
+// AppendWithRowVersions inserts a record and its row-version updates in one
+// transaction. The scan path needs both or neither: committing the record
+// alone and then failing to record its row versions would make the next
+// scan re-emit the same changes as duplicate records.
+func (s *Store) AppendWithRowVersions(ctx context.Context, r *Record, entries []RowVersionEntry) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO records(id, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?)`,
+		r.ID, r.Host, r.Tag, r.Idx, r.Version, r.Timestamp, r.Nonce, r.Data,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrRecordConflict
+	}
+	if len(entries) > 0 {
+		stmt, err := tx.PrepareContext(ctx,
+			`INSERT INTO row_versions(table_name, pk, time_updated) VALUES(?,?,?)
+			 ON CONFLICT(table_name, pk) DO UPDATE SET time_updated=MAX(time_updated, excluded.time_updated)`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stmt.Close() }()
+		for _, e := range entries {
+			if _, err := stmt.ExecContext(ctx, e.Table, e.PK, e.TimeUpdated); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+// AppendBatch inserts records in a single transaction with one prepared
+// statement. Downloading a 1000-record page previously paid one autocommit
+// (and one statement prepare) per record.
+func (s *Store) AppendBatch(ctx context.Context, recs []*Record) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT OR IGNORE INTO records(id, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, r := range recs {
+		if _, err := stmt.ExecContext(ctx, r.ID, r.Host, r.Tag, r.Idx, r.Version, r.Timestamp, r.Nonce, r.Data); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
 }
 
 // Has reports whether a record id is already stored.
@@ -135,7 +261,8 @@ func (s *Store) List(ctx context.Context, host, tag string, start, count uint64)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*Record
+	capHint := min(count, 1024)
+	out := make([]*Record, 0, capHint)
 	for rows.Next() {
 		r := &Record{}
 		if err := rows.Scan(&r.ID, &r.Host, &r.Tag, &r.Idx, &r.Version, &r.Timestamp, &r.Nonce, &r.Data); err != nil {
@@ -183,6 +310,41 @@ func (s *Store) RowVersion(ctx context.Context, table, pk string) (int64, error)
 	}
 
 	return v, err
+}
+
+// RowVersionEntry is one row_versions update for SetRowVersions.
+type RowVersionEntry struct {
+	Table       string
+	PK          string
+	TimeUpdated int64
+}
+
+// SetRowVersions records many row versions in a single transaction with one
+// prepared statement. Echo suppression after a scan/apply previously paid
+// one autocommit per change (measured ~28ms per 500 rows).
+func (s *Store) SetRowVersions(ctx context.Context, entries []RowVersionEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO row_versions(table_name, pk, time_updated) VALUES(?,?,?)
+		 ON CONFLICT(table_name, pk) DO UPDATE SET time_updated=MAX(time_updated, excluded.time_updated)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, e := range entries {
+		if _, err := stmt.ExecContext(ctx, e.Table, e.PK, e.TimeUpdated); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
 }
 
 // SetRowVersion records the newest time_updated seen for a row (max-wins).

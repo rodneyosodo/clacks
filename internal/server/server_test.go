@@ -117,3 +117,65 @@ func TestRecordRoundTrip(t *testing.T) {
 		t.Fatalf("wipe failed: %+v", st2)
 	}
 }
+
+func TestNextEndBound(t *testing.T) {
+	srv := testServer(t)
+	tok := register(t, srv)
+	recs := make([]*record.Record, 5)
+	for i := range recs {
+		recs[i] = &record.Record{
+			ID: "r" + string(rune('0'+i)), Host: "h", Tag: "opencode", Idx: uint64(i),
+			Timestamp: 1, Nonce: []byte("n"), Data: []byte("d"),
+		}
+	}
+	if rec := doReq(t, srv, "POST", "/api/v0/record", recs, tok); rec.Code != 200 {
+		t.Fatalf("upload %d: %s", rec.Code, rec.Body.String())
+	}
+	// Bounded to [0, 2): sparse-range workers must not spill over.
+	rec := doReq(t, srv, "GET", "/api/v0/record/next?host=h&tag=opencode&start=0&count=100&end=2", nil, tok)
+	if rec.Code != 200 {
+		t.Fatalf("next %d: %s", rec.Code, rec.Body.String())
+	}
+	var page []*record.Record
+	_ = json.Unmarshal(rec.Body.Bytes(), &page)
+	if len(page) != 2 || page[0].Idx != 0 || page[1].Idx != 1 {
+		t.Fatalf("bad bounded page: %+v", page)
+	}
+	if rec := doReq(t, srv, "GET", "/api/v0/record/next?host=h&tag=opencode&start=2&count=100&end=2", nil, tok); rec.Code != 400 {
+		t.Fatalf("end <= start: got %d, want 400", rec.Code)
+	}
+}
+
+func TestNextIndex(t *testing.T) {
+	srv := testServer(t)
+	tok := register(t, srv)
+	recs := []*record.Record{
+		{ID: "r5", Host: "h", Tag: "opencode", Idx: 5, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")},
+		{ID: "r5000", Host: "h", Tag: "opencode", Idx: 5000, Timestamp: 1, Nonce: []byte("n"), Data: []byte("d")},
+	}
+	if rec := doReq(t, srv, "POST", "/api/v0/record", recs, tok); rec.Code != 200 {
+		t.Fatalf("upload %d: %s", rec.Code, rec.Body.String())
+	}
+	get := func(path string) map[string]any {
+		rec := doReq(t, srv, "GET", path, nil, tok)
+		if rec.Code != 200 {
+			t.Fatalf("nextidx %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+
+		return out
+	}
+	if got := get("/api/v0/record/nextidx?host=h&tag=opencode&from=0")["idx"]; got != float64(5) {
+		t.Fatalf("from=0 idx=%v, want 5", got)
+	}
+	if got := get("/api/v0/record/nextidx?host=h&tag=opencode&from=6")["idx"]; got != float64(5000) {
+		t.Fatalf("from=6 idx=%v, want 5000", got)
+	}
+	if got := get("/api/v0/record/nextidx?host=h&tag=opencode&from=5001")["idx"]; got != nil {
+		t.Fatalf("from=5001 idx=%v, want null", got)
+	}
+	if rec := doReq(t, srv, "GET", "/api/v0/record/nextidx?host=h", nil, tok); rec.Code != 400 {
+		t.Fatalf("missing tag: got %d, want 400", rec.Code)
+	}
+}

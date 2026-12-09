@@ -1,7 +1,8 @@
 package record
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,18 +37,22 @@ func NowMicros() int64 { return time.Now().UnixMicro() }
 
 // SortedSeries returns series keys in deterministic order.
 func (s Status) SortedSeries() []Series {
-	var out []Series
+	n := 0
+	for _, tags := range s {
+		n += len(tags)
+	}
+	out := make([]Series, 0, n)
 	for h, tags := range s {
 		for t := range tags {
 			out = append(out, Series{Host: h, Tag: t})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Host != out[j].Host {
-			return out[i].Host < out[j].Host
+	slices.SortFunc(out, func(a, b Series) int {
+		if c := cmp.Compare(a.Host, b.Host); c != 0 {
+			return c
 		}
 
-		return out[i].Tag < out[j].Tag
+		return cmp.Compare(a.Tag, b.Tag)
 	})
 
 	return out

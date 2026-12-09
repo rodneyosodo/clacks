@@ -2,13 +2,16 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/rodneyosodo/clacks/internal/client"
+	"github.com/rodneyosodo/clacks/internal/crypto"
 	"github.com/rodneyosodo/clacks/internal/record"
 	"github.com/rodneyosodo/clacks/internal/source"
 )
@@ -52,6 +55,14 @@ func (s *Session) Sync(ctx context.Context) error {
 		}
 		switch d.Op {
 		case Upload:
+			// Fill any gap below the remote maximum first: Diff compares
+			// only maxima, so a local hole beside a remote copy would
+			// otherwise never be downloaded.
+			if d.Remote != nil {
+				if err := s.fillGap(ctx, d.Host, d.Tag, *d.Remote); err != nil {
+					return err
+				}
+			}
 			slog.Info("uploading", slog.String("host", d.Host), slog.String("tag", d.Tag))
 			if err := s.upload(ctx, d.Host, d.Tag, remote); err != nil {
 				return err
@@ -61,11 +72,20 @@ func (s *Session) Sync(ctx context.Context) error {
 			if d.Remote == nil {
 				continue
 			}
-			if err := s.download(ctx, d.Host, d.Tag, local, *d.Remote); err != nil {
+			if err := s.download(ctx, d.Host, d.Tag, *d.Remote); err != nil {
 				return err
 			}
 		case Noop:
-			slog.Debug("up to date", slog.String("host", d.Host), slog.String("tag", d.Tag))
+			// Equal maxima can still hide a gap (a failed page beside a
+			// committed later page). Check contiguity before declaring
+			// the series up to date.
+			if d.Remote != nil {
+				if err := s.fillGap(ctx, d.Host, d.Tag, *d.Remote); err != nil {
+					return err
+				}
+			} else {
+				slog.Debug("up to date", slog.String("host", d.Host), slog.String("tag", d.Tag))
+			}
 		}
 	}
 
@@ -99,55 +119,70 @@ func (s *Session) scanSource(ctx context.Context, src source.Source) error {
 	if err != nil {
 		return err
 	}
+	// One MAX(idx) lookup for the whole scan, incremented locally per
+	// batch, instead of one query per record.
+	next, err := s.Store.NextIdx(ctx, s.HostID, src.Tag())
+	if err != nil {
+		return err
+	}
 	for _, batch := range batches {
-		next, err := s.Store.NextIdx(ctx, s.HostID, src.Tag())
-		if err != nil {
-			return err
+		// Echo suppression entries, committed atomically with the record
+		// below: scanned rows are "already synced" only once both land.
+		entries := make([]record.RowVersionEntry, len(batch.Changes))
+		for i, ch := range batch.Changes {
+			entries[i] = record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated}
 		}
-		id := uuid.Must(uuid.NewV7()).String()
-		aad := aadFor(id, s.HostID, src.Tag(), next)
-		// batch.JSON was marshalled once by BatchChanges; don't redo it.
-		nonce, data, err := record.EncodeJSON(s.Key, aad, batch.JSON)
-		if err != nil {
-			return err
-		}
-		rec := &record.Record{
-			ID: id, Host: s.HostID, Tag: src.Tag(), Idx: next,
-			Version: s.Version, Timestamp: record.NowMicros(),
-			Nonce: nonce, Data: data,
-		}
-		if err := s.Store.Append(ctx, rec); err != nil {
-			return err
-		}
-		// Echo suppression: scanned rows are "already synced".
-		for _, ch := range batch.Changes {
-			if err := s.Store.SetRowVersion(ctx, ch.Table, ch.PK, ch.TimeUpdated); err != nil {
+		// Insert with conflict detection: a concurrent scan (another
+		// process on the same store, or a second Sync in this process)
+		// may have taken `next` after our NextIdx lookup. INSERT OR
+		// IGNORE would silently drop this batch, and marking its rows
+		// synced would lose them forever — so on conflict, re-read the
+		// next index and re-encrypt under it (new id/AAD, same JSON).
+		inserted := false
+		for range 16 {
+			id := uuid.Must(uuid.NewV7()).String()
+			aad := crypto.AAD(id, s.HostID, src.Tag(), next)
+			// batch.JSON was marshalled once by BatchChanges; don't redo it.
+			nonce, data, err := record.EncodeJSON(s.Key, aad, batch.JSON)
+			if err != nil {
+				return err
+			}
+			rec := &record.Record{
+				ID: id, Host: s.HostID, Tag: src.Tag(), Idx: next,
+				Version: s.Version, Timestamp: record.NowMicros(),
+				Nonce: nonce, Data: data,
+			}
+			err = s.Store.AppendWithRowVersions(ctx, rec, entries)
+			if err == nil {
+				inserted = true
+
+				break
+			}
+			if !errors.Is(err, record.ErrRecordConflict) {
+				return err
+			}
+			next, err = s.Store.NextIdx(ctx, s.HostID, src.Tag())
+			if err != nil {
 				return err
 			}
 		}
+		if !inserted {
+			return fmt.Errorf("scan %s: could not allocate a record index after repeated conflicts", src.Tag())
+		}
+		next++
 	}
 
 	return nil
 }
 
 func aadFor(id, host, tag string, idx uint64) []byte {
-	return []byte(id + "|" + host + "|" + tag + "|" + itoa(idx))
+	return crypto.AAD(id, host, tag, idx)
 }
 
-func itoa(n uint64) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-
-	return string(b[i:])
-}
+// replayKey is the meta key remembering "replay apply from this idx" for a
+// series whose applied cursor once jumped over a missing record (set by
+// download when it fills a hole at or below the cursor).
+func replayKey(host, tag string) string { return "apply_replay\x00" + host + "\x00" + tag }
 
 // pageSize is how many records a store query fetches at once. 1000 is the
 // maximum the server accepts for a download page, and it keeps a 3000-record
@@ -294,41 +329,88 @@ func (s *Session) upload(ctx context.Context, host, tag string, remote record.St
 	})
 }
 
-// download pulls every record up to remoteMax. Knowing the remote high-water
-// mark up front means we can size the work exactly instead of probing until a
-// short page comes back.
-func (s *Session) download(ctx context.Context, host, tag string, local record.Status, remoteMax uint64) error {
-	start := uint64(0)
-	if l, ok := local.MaxIdx(host, tag); ok {
-		start = l + 1
+// fillGap downloads any missing records below remoteMax, when the local
+// series has a hole. Diff sees only maxima, so without this an equal (or
+// locally ahead) maximum would mask a gap forever.
+func (s *Session) fillGap(ctx context.Context, host, tag string, remoteMax uint64) error {
+	start, err := s.Store.ContiguousStart(ctx, host, tag)
+	if err != nil {
+		return err
 	}
 	if start > remoteMax {
 		return nil
+	}
+	slog.Info("downloading missing records", slog.String("host", host), slog.String("tag", tag), slog.Uint64("from", start))
+
+	return s.download(ctx, host, tag, remoteMax)
+}
+
+// download pulls every record up to remoteMax. Knowing the remote high-water
+// mark up front means we can size the work exactly instead of probing until a
+// short page comes back.
+func (s *Session) download(ctx context.Context, host, tag string, remoteMax uint64) error {
+	// Resume from the first missing index, not max+1: page workers commit
+	// out of order, so a failed lower page beside a committed higher page
+	// would otherwise be skipped forever (and apply's cursor would jump
+	// over it).
+	start, err := s.Store.ContiguousStart(ctx, host, tag)
+	if err != nil {
+		return err
+	}
+	if start > remoteMax {
+		return nil
+	}
+	// Legacy-hole marker: if the applied cursor already sits beyond the
+	// first missing index, an older sync must have advanced it past a
+	// record that was missing at apply time. Remember where to replay
+	// from so applySource revisits the (now downloading) record instead
+	// of starting above the cursor forever.
+	if cursor, err := s.Store.AppliedCursor(ctx, host, tag); err == nil && cursor >= 0 && start <= uint64(cursor) {
+		if err := s.Store.MetaSet(ctx, replayKey(host, tag), strconv.FormatUint(start, 10)); err != nil {
+			return err
+		}
 	}
 	var next atomic.Uint64
 	next.Store(start)
 
 	return runPages(ctx, downloadConcurrency, func(ctx context.Context) (uint64, bool, error) {
-		from := next.Load()
-		if from > remoteMax {
-			return 0, false, nil
+		// Claim a distinct page-sized range with a CAS. The previous
+		// Load-then-Store let every worker fetch the same first page
+		// (and regress the cursor), duplicating bandwidth and inserts.
+		var from uint64
+		for {
+			from = next.Load()
+			if from > remoteMax {
+				return 0, false, nil
+			}
+			if next.CompareAndSwap(from, from+pageSize) {
+				break
+			}
 		}
-		recs, err := s.Client.Download(ctx, host, tag, from, pageSize)
+		// Bound the query to this worker's claimed interval: with sparse
+		// remote indices an unbounded LIMIT page would spill into the
+		// next worker's range and download the same records twice.
+		end := min(from+pageSize, remoteMax+1)
+		recs, err := s.Client.DownloadRange(ctx, host, tag, from, end, pageSize)
 		if err != nil {
 			return 0, false, err
 		}
 		if len(recs) == 0 {
-			return 0, false, nil
-		}
-		for _, r := range recs {
-			if err := s.Store.Append(ctx, r); err != nil {
+			// Empty range (sparse series): jump to the next populated
+			// remote index instead of probing every page.
+			more, err := s.jumpPastEmpty(ctx, host, tag, from, remoteMax, &next)
+			if err != nil {
 				return 0, false, err
 			}
+
+			return 0, more, nil
+		}
+		if err := s.Store.AppendBatch(ctx, recs); err != nil {
+			return 0, false, err
 		}
 		last := recs[len(recs)-1].Idx
-		next.Store(last + 1)
 
-		return last, last < remoteMax, nil
+		return last, from+pageSize <= remoteMax, nil
 	})
 }
 
@@ -353,8 +435,28 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 		if cursor >= 0 {
 			start = uint64(cursor) + 1
 		}
+		// Replay marker (see download): an earlier sync advanced the
+		// cursor past a since-filled hole; start below the cursor so the
+		// filled record is applied this time.
+		markerKey := replayKey(host, src.Tag())
+		hasReplay := false
+		if marker, err := s.Store.MetaGet(ctx, markerKey); err != nil {
+			return err
+		} else if marker != "" {
+			if from, err := strconv.ParseUint(marker, 10, 64); err == nil && from < start {
+				start = from
+				hasReplay = true
+			}
+		}
 		maxIdx, _ := status.MaxIdx(host, src.Tag())
 		batchStart := start
+		// blocked latches at the first gap/deferred record across ALL
+		// batches of this call: later records still apply (idempotent
+		// replay), but the cursor must never move past the earliest
+		// unapplied index or that record would be skipped forever.
+		blocked := false
+		haveAdvance := false
+		var lastAdvanceTo uint64
 		for batchStart <= maxIdx {
 			recs, err := s.Store.List(ctx, host, src.Tag(), batchStart, 100)
 			if err != nil {
@@ -363,57 +465,133 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			if len(recs) == 0 {
 				break
 			}
-			// Decode per record so the applied cursor can stop at the
-			// first record the source deferred (see below).
-			recChanges := make([][]record.Change, len(recs))
-			var changes []record.Change
-			for i, r := range recs {
-				aad := aadFor(r.ID, r.Host, r.Tag, r.Idx)
-				ch, err := record.DecodePayload(s.Key, aad, r.Nonce, r.Data)
-				if err != nil {
-					return fmt.Errorf("decrypt %s/%d: %w (wrong key? run `clacks key` on the other machine)", host, r.Idx, err)
-				}
-				recChanges[i] = ch
-				changes = append(changes, ch...)
+			recChanges, deferred, err := s.applyRecords(ctx, src, host, recs)
+			if err != nil {
+				return err
 			}
-			if len(changes) > 0 {
-				slog.Info("applying remote changes", slog.String("tag", src.Tag()), slog.Int("changes", len(changes)))
-				if err := src.Apply(ctx, changes); err != nil {
-					return err
-				}
-				logSourceWarnings(src)
-			}
-			deferred := deferredSkipKeys(src)
 			// Advance the cursor only over records the source fully
 			// applied. A record containing a deferred change (e.g.
 			// session_part rows this database cannot hold yet) stops the
 			// watermark: later records still applied above, and
 			// re-applying them next sync is idempotent, but the deferred
-			// records replay once the source can hold them.
+			// records replay once the source can hold them. Only the
+			// final watermark matters, so write it once per batch
+			// instead of once per record.
+			wasBlocked := blocked
+			var advanceTo uint64
+			advance := false
+			// Stop at the first index gap too: advancing past a missing
+			// record would skip it forever once it downloads. Records
+			// beyond the gap still applied above and replay idempotently.
+			expected := batchStart
 			for i, r := range recs {
-				if hasAnyKey(recChanges[i], deferred) {
+				if r.Idx != expected || hasAnyKey(recChanges[i], deferred) {
+					blocked = true
+
 					break
 				}
-				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), r.Idx); err != nil {
-					return err
-				}
+				advanceTo, advance = r.Idx, true
+				expected++
 			}
-			// Echo suppression for applied rows; deferred rows keep no
-			// row version so they are not mistaken for synced.
-			for _, ch := range changes {
-				if deferred[record.VersionKey(ch.Table, ch.PK)] {
-					continue
-				}
-				if err := s.Store.SetRowVersion(ctx, ch.Table, ch.PK, ch.TimeUpdated); err != nil {
+			if advance && !wasBlocked {
+				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), advanceTo); err != nil {
 					return err
 				}
+				lastAdvanceTo, haveAdvance = advanceTo, true
 			}
 			batchStart = recs[len(recs)-1].Idx + 1
+		}
+		// Replay complete once the cursor has re-advanced contiguously
+		// to (or past) its previous watermark without hitting a block.
+		if hasReplay && !blocked && haveAdvance && (cursor < 0 || lastAdvanceTo >= uint64(cursor)) {
+			if err := s.Store.MetaSet(ctx, markerKey, ""); err != nil {
+				return err
+			}
 		}
 		_ = ctx
 	}
 
 	return nil
+}
+
+// applyRecords decodes one batch, applies it to the source, and records
+// echo-suppression row versions. It returns the per-record changes and the
+// deferred-skip keys so the caller can advance the applied cursor only
+// over fully-applied contiguous records.
+func (s *Session) applyRecords(ctx context.Context, src source.Source, host string, recs []*record.Record) ([][]record.Change, map[string]bool, error) {
+	// Decode per record so the applied cursor can stop at the first
+	// record the source deferred (see applySource).
+	recChanges := make([][]record.Change, len(recs))
+	var changes []record.Change
+	for i, r := range recs {
+		aad := aadFor(r.ID, r.Host, r.Tag, r.Idx)
+		ch, err := record.DecodePayload(s.Key, aad, r.Nonce, r.Data)
+		if err != nil {
+			return nil, nil, fmt.Errorf("decrypt %s/%d: %w (wrong key? run `clacks key` on the other machine)", host, r.Idx, err)
+		}
+		recChanges[i] = ch
+		changes = append(changes, ch...)
+	}
+	if len(changes) > 0 {
+		slog.Info("applying remote changes", slog.String("tag", src.Tag()), slog.Int("changes", len(changes)))
+		if err := src.Apply(ctx, changes); err != nil {
+			return nil, nil, err
+		}
+		logSourceWarnings(src)
+	}
+	deferred := deferredSkipKeys(src)
+	// Echo suppression for applied rows; deferred rows keep no row
+	// version so they are not mistaken for synced. One transaction for
+	// the whole batch instead of one autocommit per change.
+	entries := make([]record.RowVersionEntry, 0, len(changes))
+	for _, ch := range changes {
+		if deferred[record.VersionKey(ch.Table, ch.PK)] {
+			continue
+		}
+		entries = append(entries, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
+	}
+	if err := s.Store.SetRowVersions(ctx, entries); err != nil {
+		return nil, nil, err
+	}
+
+	return recChanges, deferred, nil
+}
+
+// jumpPastEmpty handles an empty download range in a sparse series: it
+// advances the shared claim counter to the next populated remote index
+// (when the server reports one) and reports whether more ranges remain.
+func (s *Session) jumpPastEmpty(ctx context.Context, host, tag string, from, remoteMax uint64, next *atomic.Uint64) (bool, error) {
+	nidx, ok, err := s.Client.NextIndex(ctx, host, tag, from)
+	if err != nil {
+		return false, err
+	}
+	if ok && nidx > from {
+		if nidx > remoteMax {
+			for {
+				cur := next.Load()
+				if cur > remoteMax || next.CompareAndSwap(cur, remoteMax+1) {
+					break
+				}
+			}
+
+			return false, nil
+		}
+		for {
+			cur := next.Load()
+			if cur >= nidx || next.CompareAndSwap(cur, nidx) {
+				break
+			}
+		}
+
+		return true, nil
+	}
+	// No jump available (older server, or answer raced): fall back to
+	// claiming the next page-sized range.
+	if next.Load() > remoteMax && from+pageSize > remoteMax {
+		return false, nil
+	}
+
+	return from+pageSize <= remoteMax, nil
 }
 
 // sourceWarnings is implemented by sources that collect operator-visible
