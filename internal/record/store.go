@@ -58,13 +58,14 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	// synchronous=NORMAL is the recommended pairing for WAL: a commit no
-	// longer fsyncs per transaction (the default FULL fsync measured
-	// ~1.4ms per single-row Append), while a power loss can lose at most
-	// the last transactions, never corrupt the database. Records lost
-	// that way are re-synced from peers, and row_versions are rebuilt by
-	// re-scanning, so this trades an unobservable re-sync for the fsync.
-	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000;"); err != nil {
+	// synchronous=FULL (stated explicitly): a committed record must
+	// stay committed. With NORMAL, a power loss could roll back a record
+	// that was already uploaded; the freed index would then be reused
+	// for newer data, the server would ignore the conflicting upload,
+	// and the row versions would suppress the newer data forever.
+	// Batching means few transactions per sync, so the per-commit fsync
+	// costs little now.
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000;"); err != nil {
 		_ = db.Close()
 
 		return nil, err

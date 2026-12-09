@@ -78,8 +78,10 @@ func BenchmarkScanCold(b *testing.B) {
 }
 
 func BenchmarkScanSteadyState(b *testing.B) {
-	// Daemon steady state: everything already synced, one session touched.
-	// versions marks all rows at their current time_updated.
+	// Idle-scan benchmark (not a touched-session scan): every session has
+	// time_updated=100 in both the database and versions, Scan emits zero
+	// changes, and this measures only the unchanged-session pre-check path
+	// that a daemon pays when nothing has changed since the last sync.
 	p := benchDB(b, 100, 10, 2)
 	src := &Source{DBPath: p}
 	versions := map[string]int64{"project\x00proj1": 1}
