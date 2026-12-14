@@ -1018,7 +1018,7 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 		return err
 	}
 
-	infos, required, err := tableInfos(ctx, db, sc)
+	infos, required, nullDefaults, err := tableInfos(ctx, db, sc)
 	if err != nil {
 		return err
 	}
@@ -1058,22 +1058,33 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 
 		return nil
 	}
-	var namesBuf []string
 	// Row versions to echo-suppress, flushed in one transaction on the
 	// clacks store after this transaction commits — previously one
 	// autocommit on that store per applied change.
-	applied := make([]record.RowVersionEntry, 0, len(changes))
 	// Existing local worktree per project id ("" = none found), so a
 	// batch touching many sessions of one project queries once.
-	projectWorktree := map[string]string{}
 
 	skipped := map[string]bool{}
-	warnSkip := func(table string) {
+	// applied collects row versions to echo-suppress, flushed in one
+	// transaction on the clacks store after this transaction commits.
+	// projectWorktree caches existing local worktrees per project id
+	// (only found values), so a batch touching many sessions of one
+	// project queries once.
+	st := &applyState{
+		sc:              sc,
+		cache:           upsertCache,
+		batch:           batch,
+		flush:           flush,
+		applied:         make([]record.RowVersionEntry, 0, len(changes)),
+		projectWorktree: map[string]string{},
+	}
+	st.warnSkip = func(table string) {
 		if !skipped[table] {
 			skipped[table] = true
 			s.Warns = append(s.Warns, fmt.Sprintf("skipped table %q: not present in the local opencode %d database (this machine's opencode differs from whoever uploaded it)", table, sc.major))
 		}
 	}
+	warnSkip := st.warnSkip
 
 	for _, ch := range ordered {
 		select {
@@ -1096,68 +1107,12 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 			if err := s.applyTombstone(ctx, tx, sc, ch); err != nil {
 				return err
 			}
-			applied = append(applied, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
+			st.applied = append(st.applied, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
 
 			continue
 		}
-		info, ok := infos[ch.Table]
-		if !ok {
-			// Expected when machines run different opencode majors: records for
-			// a table this database does not have are reported once, not per row.
-			warnSkip(ch.Table)
-			s.deferSessionPart(sc, ch)
-
-			continue
-		}
-		// NOT NULL without default must be present. Checked on the payload:
-		// required columns are local columns, so payload presence matches
-		// what the old filtered copy would have held. The payload map is
-		// never mutated (values are resolved into the batch below), so one
-		// Changes slice can be Applied to several targets in turn.
-		if name := missingRequired(ch.Columns, required[ch.Table]); name != "" {
-			s.Warns = append(s.Warns, fmt.Sprintf("skip %s %s: missing NOT NULL %s", ch.Table, ch.PK, name))
-
-			continue
-		}
-		// A project row's local-worktree lookup runs inside this
-		// transaction and must see inserts buffered so far, so flush
-		// first; a found local worktree then overrides the payload's.
-		var projWorktree string
-		projOverride := false
-		if ch.Table == "project" {
-			if err := flush(); err != nil {
-				return err
-			}
-			if id, _ := ch.Columns["id"].(string); id != "" {
-				if existing := s.localWorktree(ctx, tx, id, projectWorktree); existing != "" {
-					projWorktree, projOverride = existing, true
-				}
-			}
-		}
-		_, hasTU := info["time_updated"]
-		cond := ch.TimeUpdated != 0 && hasTU
-		pkCols := pkColsFor(ch.Table)
-		namesBuf = changeColumnNames(namesBuf, ch, info, pkCols, cond, projOverride)
-		if batch.rows > 0 && (batch.table != ch.Table || batch.cond != cond || !slices.Equal(batch.names, namesBuf)) {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-		if batch.rows == 0 {
-			batch.table, batch.cond, batch.firstPK = ch.Table, cond, ch.PK
-			batch.names = append(batch.names[:0], namesBuf...)
-		}
-		vals, err := s.appendRowValues(batch.vals, ch, namesBuf, cond, pkCols, sc, projOverride, projWorktree)
-		if err != nil {
+		if err := s.applyOne(ctx, tx, st, ch, infos, required, nullDefaults); err != nil {
 			return err
-		}
-		batch.vals = vals
-		batch.rows++
-		applied = append(applied, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
-		if batch.rows >= maxUpsertBatchRows {
-			if err := flush(); err != nil {
-				return err
-			}
 		}
 	}
 	if err := flush(); err != nil {
@@ -1171,7 +1126,7 @@ func (s *Source) Apply(ctx context.Context, changes []record.Change) error {
 	// caller sees an error and the next sync re-applies idempotently,
 	// whereas marking before commit could suppress rows that never landed.
 	if s.Store != nil {
-		if err := s.Store.SetRowVersions(ctx, applied); err != nil {
+		if err := s.Store.SetRowVersions(ctx, st.applied); err != nil {
 			return err
 		}
 	}
@@ -1218,6 +1173,18 @@ func missingRequired(cols map[string]any, required []string) string {
 	return ""
 }
 
+// nullDefaultValue reports whether cols supplies an explicit NULL for
+// any NOT NULL DEFAULT column in nullDefaults.
+func nullDefaultValue(cols map[string]any, nullDefaults []string) bool {
+	for _, name := range nullDefaults {
+		if v, ok := cols[name]; ok && v == nil {
+			return true
+		}
+	}
+
+	return false
+}
+
 // changeColumnNames returns the sorted INSERT column set for ch in dst
 // (reused as scratch): payload columns the local table has, plus PK /
 // time_updated / project-worktree columns the payload lacks.
@@ -1244,28 +1211,37 @@ func changeColumnNames(dst []string, ch record.Change, info map[string]columnInf
 	return dst
 }
 
-// tableInfos resolves column info and the NOT NULL-without-default
-// column list per synced table, once for an Apply.
-func tableInfos(ctx context.Context, db querier, sc *schema) (map[string]map[string]columnInfo, map[string][]string, error) {
+// tableInfos resolves column info plus, per synced table, the NOT
+// NULL-without-default columns (missingRequired) and the NOT NULL
+// DEFAULT columns (nullDefaults: an explicit NULL there is only
+// producible by a schema that allows it, and needs the stale check in
+// Apply). time_updated is excluded from nullDefaults: Apply stamps it.
+func tableInfos(ctx context.Context, db querier, sc *schema) (map[string]map[string]columnInfo, map[string][]string, map[string][]string, error) {
 	infos := map[string]map[string]columnInfo{}
 	required := map[string][]string{}
+	nullDefaults := map[string][]string{}
 	for _, tbl := range sc.tables {
 		info, err := tableInfo(ctx, db, tbl)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if len(info) == 0 {
-			return nil, nil, fmt.Errorf("opencode table %q missing locally", tbl)
+			return nil, nil, nil, fmt.Errorf("opencode table %q missing locally", tbl)
 		}
 		infos[tbl] = info
 		for name, ci := range info {
-			if ci.notNull && !ci.hasDefault && !ci.pk {
+			if !ci.notNull || ci.pk {
+				continue
+			}
+			if !ci.hasDefault {
 				required[tbl] = append(required[tbl], name)
+			} else if name != "time_updated" {
+				nullDefaults[tbl] = append(nullDefaults[tbl], name)
 			}
 		}
 	}
 
-	return infos, required, nil
+	return infos, required, nullDefaults, nil
 }
 
 // maxUpsertBatchRows caps rows per multi-row INSERT. At ~10 columns that
@@ -1287,19 +1263,55 @@ type upsertBatch struct {
 // count). Rows arrive grouped by table with almost always identical
 // column sets, so few shapes are ever prepared. The newer-wins check is
 // folded into the INSERT ... ON CONFLICT ... WHERE clause (see
-// multiStmt), so no per-row SELECT is needed.
+// multiStmt), so the only SELECT is the rare stale-NULL check.
 type upsertCache struct {
-	byKey map[string]*sql.Stmt
+	byKey      map[string]*sql.Stmt
+	selByTable map[string]*sql.Stmt
 }
 
 func newUpsertCache() *upsertCache {
-	return &upsertCache{byKey: map[string]*sql.Stmt{}}
+	return &upsertCache{byKey: map[string]*sql.Stmt{}, selByTable: map[string]*sql.Stmt{}}
 }
 
 func (c *upsertCache) close() {
 	for _, s := range c.byKey {
 		_ = s.Close()
 	}
+	for _, s := range c.selByTable {
+		_ = s.Close()
+	}
+}
+
+// staleByLocalTU reports whether the stored row for pk is at least as new
+// as tu (so the batched INSERT's conflict WHERE would skip it). Used only
+// for rows carrying NULL in a NOT NULL DEFAULT column, whose INSERT fails
+// the constraint before that WHERE can skip them (see Apply). A missing
+// row or an unreadable/NULL stored timestamp reports false, so the
+// batched INSERT surfaces the constraint error for new/newer rows exactly
+// as the pre-batching SELECT-based check did.
+func (c *upsertCache) staleByLocalTU(ctx context.Context, tx *sql.Tx, table, pk string, tu int64) (bool, error) {
+	pkCols, pkVals, err := pkColumns(table, pk, map[string]any{})
+	if err != nil {
+		return false, err
+	}
+	stmt, ok := c.selByTable[table]
+	if !ok {
+		set := make([]string, len(pkCols))
+		for i, col := range pkCols {
+			set[i] = col + "=?"
+		}
+		stmt, err = tx.PrepareContext(ctx, fmt.Sprintf(`SELECT time_updated FROM %s WHERE %s`, table, strings.Join(set, " AND ")))
+		if err != nil {
+			return false, err
+		}
+		c.selByTable[table] = stmt
+	}
+	var existingTU sql.NullInt64
+	if err := stmt.QueryRowContext(ctx, pkVals...).Scan(&existingTU); err == nil && existingTU.Valid && existingTU.Int64 >= tu {
+		return true, nil
+	}
+
+	return false, nil
 }
 
 // multiStmt returns the prepared INSERT for b's shape and row count,
@@ -1310,7 +1322,10 @@ func (c *upsertCache) close() {
 // is NULL, matching the old SELECT-based check). CASTs mirror the integer
 // coercion the SELECT + NullInt64 scan applied; brand-new rows always
 // insert. When cond is false the upsert is unconditional, exactly as the
-// SELECT-based check behaved (it could never cause a skip).
+// SELECT-based check behaved (it could never cause a skip). One exception
+// is handled before batching (see Apply): a stale row carrying NULL in a
+// NOT NULL DEFAULT column fails the constraint before the WHERE can skip
+// it, so Apply pre-checks those rows with staleByLocalTU.
 func (c *upsertCache) multiStmt(ctx context.Context, tx *sql.Tx, b *upsertBatch) (*sql.Stmt, error) {
 	shape := b.table + "\x00" + strings.Join(b.names, ",")
 	if b.cond {
@@ -1439,67 +1454,6 @@ func pkAssignments(table, pk string) ([2]pkAssign, int, error) {
 	}
 }
 
-// valuesEqual reports whether a and b carry the same value across the
-// representations SQLite and JSON hand back (int, int64, float64,
-// json.Number, string, []byte). It backs the PK stamp check in Apply: when the payload already carries the right numeric value, storing
-// it as-is is identical because SQLite coerces numbers by column affinity
-// on write (and the conditional upsert CASTs explicitly). a == b is safe
-// here (no panic on uncomparable dynamic types) because every call site
-// compares against a string, int or int64, so an uncomparable a can never
-// share b's dynamic type.
-func valuesEqual(a, b any) bool {
-	if a == b {
-		return true
-	}
-	if af, ok := numericFloat(a); ok {
-		if bf, ok := numericFloat(b); ok {
-			return af == bf
-		}
-	}
-	as, aok := textValue(a)
-	bs, bok := textValue(b)
-
-	return aok && bok && as == bs
-}
-
-func numericFloat(v any) (float64, bool) {
-	switch t := v.(type) {
-	case int64:
-		return float64(t), true
-	case int:
-		return float64(t), true
-	case float64:
-		return t, true
-	case json.Number:
-		f, err := t.Float64()
-
-		return f, err == nil
-	case string:
-		f, err := strconv.ParseFloat(t, 64)
-
-		return f, err == nil && t != ""
-	case []byte:
-		f, err := strconv.ParseFloat(string(t), 64)
-
-		return f, err == nil && len(t) > 0
-	}
-
-	return 0, false
-}
-
-func textValue(v any) (string, bool) {
-	switch t := v.(type) {
-	case string:
-		return t, true
-	case []byte:
-		return string(t), true
-	case json.Number:
-		return string(t), true
-	}
-
-	return "", false
-}
-
 func pkColumns(table, pk string, cols map[string]any) ([]string, []any, error) {
 	assigns, n, err := pkAssignments(table, pk)
 	if err != nil {
@@ -1568,6 +1522,146 @@ func (s *Source) ListSessions(ctx context.Context, versions map[string]int64) ([
 	return out, nil
 }
 
+// skipStaleNullDefault reports whether ch carries NULL in a NOT NULL
+// DEFAULT column and the stored row is at least as new, so Apply must
+// skip it instead of letting the batched INSERT fail the constraint.
+// The pending batch is flushed first so the local-timestamp check sees
+// rows buffered so far in this transaction.
+func (s *Source) skipStaleNullDefault(ctx context.Context, tx *sql.Tx, cache *upsertCache, flush func() error, ch record.Change, nullDefaults []string) (bool, error) {
+	if !nullDefaultValue(ch.Columns, nullDefaults) {
+		return false, nil
+	}
+	if err := flush(); err != nil {
+		return false, err
+	}
+
+	return cache.staleByLocalTU(ctx, tx, ch.Table, ch.PK, ch.TimeUpdated)
+}
+
+// projectRowWorktree returns the already-local worktree for a project
+// row, if one exists. The lookup runs inside this transaction and must
+// see inserts buffered so far, so the batch is flushed first; a found
+// worktree overrides the payload's. Non-project rows are a no-op.
+func (s *Source) projectRowWorktree(ctx context.Context, tx *sql.Tx, flush func() error, ch record.Change, cache map[string]string) (string, bool, error) {
+	if ch.Table != "project" {
+		return "", false, nil
+	}
+	if err := flush(); err != nil {
+		return "", false, err
+	}
+	id, _ := ch.Columns["id"].(string)
+	if id == "" {
+		return "", false, nil
+	}
+	existing := s.localWorktree(ctx, tx, id, cache)
+
+	return existing, existing != "", nil
+}
+
+// applyState carries the mutable per-Apply state shared with applyOne.
+type applyState struct {
+	sc              *schema
+	cache           *upsertCache
+	batch           *upsertBatch
+	flush           func() error
+	namesBuf        []string
+	applied         []record.RowVersionEntry
+	projectWorktree map[string]string
+	warnSkip        func(table string)
+}
+
+// applyOne validates and buffers one non-tombstone change into the
+// pending multi-row batch (see Apply for the batching invariants).
+func (s *Source) applyOne(ctx context.Context, tx *sql.Tx, st *applyState, ch record.Change, infos map[string]map[string]columnInfo, required, nullDefaults map[string][]string) error {
+	sc := st.sc
+	info, ok := infos[ch.Table]
+	if !ok {
+		// Expected when machines run different opencode majors: records for
+		// a table this database does not have are reported once, not per row.
+		st.warnSkip(ch.Table)
+		s.deferSessionPart(sc, ch)
+
+		return nil
+	}
+	// NOT NULL without default must be present. Checked on the payload:
+	// required columns are local columns, so payload presence matches
+	// what the old filtered copy would have held. The payload map is
+	// never mutated (values are resolved into the batch below), so one
+	// Changes slice can be Applied to several targets in turn.
+	if name := missingRequired(ch.Columns, required[ch.Table]); name != "" {
+		s.Warns = append(s.Warns, fmt.Sprintf("skip %s %s: missing NOT NULL %s", ch.Table, ch.PK, name))
+
+		return nil
+	}
+	projWorktree, projOverride, err := s.projectRowWorktree(ctx, tx, st.flush, ch, st.projectWorktree)
+	if err != nil {
+		return err
+	}
+	_, hasTU := info["time_updated"]
+	cond := ch.TimeUpdated != 0 && hasTU
+	pkCols := pkColsFor(ch.Table)
+	// A stale row carrying NULL in a NOT NULL DEFAULT column (only
+	// producible by a schema that allows that NULL) must skip here:
+	// SQLite checks the constraint on the proposed row before the
+	// conflict WHERE can skip it, which would roll back the whole
+	// batch. Flush first so the check sees rows buffered so far.
+	// Newer/new rows fall through and keep the constraint error.
+	if cond {
+		stale, err := s.skipStaleNullDefault(ctx, tx, st.cache, st.flush, ch, nullDefaults[ch.Table])
+		if err != nil {
+			return err
+		}
+		if stale {
+			st.applied = append(st.applied, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
+
+			return nil
+		}
+	}
+	st.namesBuf = changeColumnNames(st.namesBuf, ch, info, pkCols, cond, projOverride)
+	if st.batch.rows > 0 && (st.batch.table != ch.Table || st.batch.cond != cond || !slices.Equal(st.batch.names, st.namesBuf)) {
+		if err := st.flush(); err != nil {
+			return err
+		}
+	}
+	if st.batch.rows == 0 {
+		st.batch.table, st.batch.cond, st.batch.firstPK = ch.Table, cond, ch.PK
+		st.batch.names = append(st.batch.names[:0], st.namesBuf...)
+	}
+	vals, err := s.appendRowValues(st.batch.vals, ch, st.namesBuf, cond, pkCols, sc, projOverride, projWorktree)
+	if err != nil {
+		return err
+	}
+	st.batch.vals = vals
+	st.batch.rows++
+	st.applied = append(st.applied, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
+	if st.batch.rows >= maxUpsertBatchRows {
+		if err := st.flush(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// pkValueExact reports whether v already carries the PK component
+// assigned exactly — same dynamic type and value. Cross-type numeric
+// equality (float64 vs int) deliberately does not count: a float64 from
+// JSON may have rounded a large integer PK component.
+func pkValueExact(v, assigned any) bool {
+	switch a := assigned.(type) {
+	case string:
+		s, ok := v.(string)
+
+		return ok && s == a
+	case int:
+		n, ok := v.(int)
+
+		return ok && n == a
+	}
+
+	return false
+}
+
 // appendRowValues appends one change's values (in names order) to dst:
 // payload values with the PK/time_updated stamps and path rewrites the
 // per-row code used to apply to its filtered copy. The payload map is
@@ -1577,7 +1671,7 @@ func (s *Source) appendRowValues(dst []any, ch record.Change, names []string, co
 	nAssign := 0
 	assignsDone := false
 	for _, name := range names {
-		v, present := ch.Columns[name]
+		v := ch.Columns[name]
 		switch {
 		case cond && name == "time_updated":
 			v = ch.TimeUpdated
@@ -1592,7 +1686,7 @@ func (s *Source) appendRowValues(dst []any, ch record.Change, names []string, co
 				v = s.RewritePath(w)
 			}
 		case len(pkCols) == 1 && name == pkCols[0]:
-			if !present || v != ch.PK {
+			if !pkValueExact(v, ch.PK) {
 				v = ch.PK
 			}
 		case len(pkCols) == 2 && (name == pkCols[0] || name == pkCols[1]):
@@ -1603,8 +1697,13 @@ func (s *Source) appendRowValues(dst []any, ch record.Change, names []string, co
 				}
 				assigns, nAssign, assignsDone = a, n, true
 			}
+			// Bind the parsed PK components unless the payload already
+			// carries them exactly (same type and value): payload
+			// numbers arrive as float64 via JSON and can round (e.g.
+			// ordinal 9007199254740993 -> ...992), which would write
+			// the row under a different key than sync records.
 			for _, a := range assigns[:nAssign] {
-				if a.k == name && !valuesEqual(v, a.v) {
+				if a.k == name && !pkValueExact(v, a.v) {
 					v = a.v
 				}
 			}

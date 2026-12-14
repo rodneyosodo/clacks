@@ -806,3 +806,72 @@ func TestApplySecondProjectChangeKeepsInsertedWorktree(t *testing.T) {
 		t.Fatalf("worktree = %q, want the first change's local rewrite /home/bob/work", wt)
 	}
 }
+
+// TestApplyStaleNullDefaultRowSkipsBatch pins the batched-INSERT
+// constraint semantics: a stale row carrying NULL in a NOT NULL DEFAULT
+// column (only producible by a sender whose schema allows that NULL)
+// must skip without aborting the batch, while a new row with the same
+// NULL still surfaces the constraint error.
+func TestApplyStaleNullDefaultRowSkipsBatch(t *testing.T) {
+	dstPath, dstDB := openFixture(t)
+	seedSession(t, dstDB, "new", 200) // msg_1 at time_updated=200
+	dst := &Source{DBPath: dstPath}
+	changes := []record.Change{
+		{Table: "message", PK: "msg_2", TimeUpdated: 300, Columns: map[string]any{
+			"id": "msg_2", "session_id": "ses_1", "time_created": int64(1), "time_updated": int64(300), "data": `{"role":"assistant"}`,
+		}},
+		{Table: "message", PK: "msg_1", TimeUpdated: 100, Columns: map[string]any{
+			"id": "msg_1", "session_id": "ses_1", "time_created": int64(1), "time_updated": int64(100), "data": nil,
+		}},
+	}
+	if err := dst.Apply(t.Context(), changes); err != nil {
+		t.Fatalf("stale NULL-default row aborted the batch: %v", err)
+	}
+	if n := countRows(t, dstDB, `SELECT COUNT(*) FROM message WHERE id='msg_2'`); n != 1 {
+		t.Fatalf("valid row lost with the aborted batch: count=%d", n)
+	}
+	var data string
+	var tu int64
+	if err := dstDB.QueryRowContext(t.Context(), `SELECT data, time_updated FROM message WHERE id='msg_1'`).Scan(&data, &tu); err != nil {
+		t.Fatal(err)
+	}
+	if tu != 200 || data != `{"role":"user"}` {
+		t.Fatalf("stale row overwrote local: tu=%d data=%s", tu, data)
+	}
+	// A new row with NULL data has no local row to be stale against: the
+	// constraint error is preserved.
+	bad := []record.Change{{Table: "message", PK: "msg_3", TimeUpdated: 300, Columns: map[string]any{
+		"id": "msg_3", "session_id": "ses_1", "time_created": int64(1), "time_updated": int64(300), "data": nil,
+	}}}
+	if err := dst.Apply(t.Context(), bad); err == nil {
+		t.Fatal("expected constraint error for new row with NULL data")
+	}
+}
+
+// TestApplySessionPartBindsExactOrdinalFromPK pins that Apply binds the
+// parsed compound-key components from Change.PK, not payload numbers:
+// JSON decoding delivers numbers as float64, in which 9007199254740993
+// rounds to 9007199254740992, while the PK string stays exact.
+func TestApplySessionPartBindsExactOrdinalFromPK(t *testing.T) {
+	dstPath, dstDB := openV2Fixture(t)
+	seedSessionV2(t, dstDB, "ses_1")
+	dst := &Source{DBPath: dstPath}
+	changes := []record.Change{{
+		Table: "session_part", PK: "amsg_ses_1:9007199254740993", TimeUpdated: 200,
+		Columns: map[string]any{
+			"message_id": "amsg_ses_1", "session_id": "ses_1",
+			"ordinal": float64(9007199254740993), "type": "text",
+			"time_created": int64(1), "time_updated": int64(200), "data": `{}`,
+		},
+	}}
+	if err := dst.Apply(t.Context(), changes); err != nil {
+		t.Fatal(err)
+	}
+	var ord int64
+	if err := dstDB.QueryRowContext(t.Context(), `SELECT ordinal FROM session_part WHERE message_id='amsg_ses_1' AND ordinal=9007199254740993`).Scan(&ord); err != nil {
+		t.Fatalf("row not written under exact PK ordinal: %v", err)
+	}
+	if ord != 9007199254740993 {
+		t.Fatalf("ordinal=%d, want 9007199254740993", ord)
+	}
+}
