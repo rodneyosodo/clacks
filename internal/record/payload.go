@@ -187,16 +187,34 @@ func tryBulkBatch(changes []Change) (Batch, int, []byte, error) {
 	return Batch{}, 0, nil, nil
 }
 
+// sliceWriter appends to a []byte through an io.Writer, letting a
+// json.Encoder write straight into the batch buffer being built.
+type sliceWriter struct{ b *[]byte }
+
+func (w sliceWriter) Write(p []byte) (int, error) {
+	*w.b = append(*w.b, p...)
+
+	return len(p), nil
+}
+
 // packChanges marshals changes one at a time into a Payload JSON envelope,
 // stopping before MaxBatchBytes (a single oversize change is allowed, as in
 // BatchChanges) or MaxBatchRows. pending, when set, is the already-marshalled
 // first change. It returns the batch, how many changes it consumed, and the
 // marshalled bytes of the first change that did not fit (nil if none).
+//
+// Each change is encoded into a reused scratch buffer (the encoder reuses
+// its internal buffer across calls, so a steady stream of same-sized rows
+// allocates ~nothing per change), size-checked, then appended to buf. The
+// scratch bytes transfer to the next batch as pending when a change does
+// not fit, so nothing is re-marshalled.
 func packChanges(changes []Change, pending []byte) (Batch, int, []byte, error) {
 	// {"changes":[]} overhead.
 	const overhead = len(`{"changes":[]}`)
 	buf := make([]byte, 0, min(MaxBatchBytes, overhead+len(changes)*64))
 	buf = append(buf, `{"changes":[`...)
+	var scratch []byte
+	enc := json.NewEncoder(sliceWriter{b: &scratch})
 	count := 0
 	for i := range changes {
 		if count >= MaxBatchRows {
@@ -206,11 +224,12 @@ func packChanges(changes []Change, pending []byte) (Batch, int, []byte, error) {
 		if i == 0 && pending != nil {
 			b = pending
 		} else {
-			var err error
-			b, err = json.Marshal(changes[i])
-			if err != nil {
+			scratch = scratch[:0]
+			if err := enc.Encode(changes[i]); err != nil {
 				return Batch{}, 0, nil, err
 			}
+			// Encoder.Encode appends a trailing newline.
+			b = scratch[:len(scratch)-1]
 		}
 		extra := len(b)
 		if count > 0 {
@@ -218,6 +237,12 @@ func packChanges(changes []Change, pending []byte) (Batch, int, []byte, error) {
 		}
 		if count > 0 && len(buf)+extra+2 > MaxBatchBytes {
 			// Does not fit: hand this change's marshal to the next batch.
+			if i == 0 {
+				// Unreachable (count > 0 implies i > 0), but pending must
+				// not alias the caller's slice if this ever changes.
+				b = append([]byte(nil), b...)
+			}
+
 			return Batch{Changes: changes[:count], JSON: append(buf, ']', '}')}, count, b, nil
 		}
 		if count > 0 {

@@ -130,10 +130,15 @@ func BenchmarkApply(b *testing.B) {
 	b.ReportAllocs()
 	// Advance every change's time_updated per iteration so the newer-wins
 	// check writes instead of skipping against the previous iteration's
-	// identical timestamps (which would measure a no-op Apply).
+	// identical timestamps (which would measure a no-op Apply). Columns
+	// carry the same value, as real scan/decoded changes do — keeping them
+	// in sync is also what lets Apply's copy-on-write skip its map clone.
 	for b.Loop() {
 		for i := range changes {
 			changes[i].TimeUpdated += 100
+			if changes[i].Columns != nil {
+				changes[i].Columns["time_updated"] = changes[i].TimeUpdated
+			}
 		}
 		if err := target.Apply(context.Background(), changes); err != nil {
 			b.Fatal(err)
