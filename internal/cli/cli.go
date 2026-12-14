@@ -143,7 +143,10 @@ func buildSession(cfg *config.Config, key [32]byte, store *record.Store) *syncpk
 	var sources []source.Source
 	if cfg.Sources.Opencode.Enabled {
 		src := opencodeSource(cfg)
-		src.Store = store
+		// Deliberately no src.Store: the sync layer flushes row versions
+		// itself after Apply (it must exclude deferred rows), so wiring
+		// the store here would pay the same transaction twice per batch.
+		// Source.Store remains for standalone Apply callers.
 		sources = append(sources, src)
 	}
 

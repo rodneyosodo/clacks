@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/rodneyosodo/clacks/internal/record"
 	"golang.org/x/crypto/bcrypt"
@@ -208,25 +209,45 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	// One prepared statement for the whole batch instead of re-parsing the
-	// INSERT per record.
-	stmt, err := tx.PrepareContext(r.Context(),
-		`INSERT OR IGNORE INTO records(id, owner, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		writeErr(w, 500, "db error")
-
-		return
-	}
-	defer func() { _ = stmt.Close() }()
 	for _, rec := range recs {
 		if rec.ID == "" || rec.Host == "" || rec.Tag == "" {
 			writeErr(w, 400, "record missing id/host/tag")
 
 			return
 		}
-		if _, err := stmt.ExecContext(r.Context(),
-			rec.ID, user, rec.Host, rec.Tag, rec.Idx, rec.Version, rec.Timestamp, rec.Nonce, rec.Data,
-		); err != nil {
+	}
+	// Multi-row INSERTs, one Exec per chunk of 100 records (900
+	// parameters) instead of one Exec per record through database/sql.
+	// Statements are prepared once per chunk size for this request.
+	const chunkRows = 100
+	stmts := map[int]*sql.Stmt{}
+	defer func() {
+		for _, stmt := range stmts {
+			_ = stmt.Close()
+		}
+	}()
+	var args []any
+	for start := 0; start < len(recs); start += chunkRows {
+		end := min(start+chunkRows, len(recs))
+		n := end - start
+		stmt, ok := stmts[n]
+		if !ok {
+			one := "(" + strings.TrimSuffix(strings.Repeat("?,", 9), ",") + ")"
+			values := strings.TrimSuffix(strings.Repeat(one+",", n), ",")
+			stmt, err = tx.PrepareContext(r.Context(),
+				`INSERT OR IGNORE INTO records(id, owner, host, tag, idx, version, timestamp, nonce, data) VALUES`+values) //nolint:gosec // values is generated (?,...) placeholders only; every value is a bound parameter
+			if err != nil {
+				writeErr(w, 500, "db error")
+
+				return
+			}
+			stmts[n] = stmt
+		}
+		args = args[:0]
+		for _, rec := range recs[start:end] {
+			args = append(args, rec.ID, user, rec.Host, rec.Tag, rec.Idx, rec.Version, rec.Timestamp, rec.Nonce, rec.Data)
+		}
+		if _, err := stmt.ExecContext(r.Context(), args...); err != nil {
 			writeErr(w, 500, "db error")
 
 			return

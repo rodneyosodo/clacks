@@ -97,7 +97,10 @@ func BenchmarkStoreSetRowVersionsBatch(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer s.Close()
-	entries := make([]RowVersionEntry, 500)
+	// 10000 entries matches a sync apply batch (100 records × ~100-500
+	// changes); at this size the one-time statement prepare amortises
+	// the way it does in production.
+	entries := make([]RowVersionEntry, 10000)
 	for i := range entries {
 		entries[i] = RowVersionEntry{Table: "part", PK: fmt.Sprintf("prt_%d", i), TimeUpdated: int64(i)}
 	}
@@ -116,7 +119,8 @@ func BenchmarkStoreAppendBatch(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer s.Close()
-	recs := make([]*Record, 100)
+	// 1000 records matches a download page (sync.pageSize).
+	recs := make([]*Record, 1000)
 	for i := range recs {
 		recs[i] = &Record{ID: fmt.Sprintf("r-%d", i), Host: "h1", Tag: "opencode", Idx: uint64(i), Timestamp: 1,
 			Nonce: make([]byte, 24), Data: make([]byte, 4096)}
@@ -128,7 +132,7 @@ func BenchmarkStoreAppendBatch(b *testing.B) {
 	for b.Loop() {
 		for i, r := range recs {
 			r.ID = fmt.Sprintf("r-%d-%d", iter, i)
-			r.Idx = uint64(iter*100 + i)
+			r.Idx = uint64(iter*1000 + i)
 		}
 		iter++
 		if err := s.AppendBatch(ctx, recs); err != nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -199,26 +200,64 @@ func (s *Store) AppendWithRowVersions(ctx context.Context, r *Record, entries []
 		return ErrRecordConflict
 	}
 	if len(entries) > 0 {
-		stmt, err := tx.PrepareContext(ctx,
-			`INSERT INTO row_versions(table_name, pk, time_updated) VALUES(?,?,?)
-			 ON CONFLICT(table_name, pk) DO UPDATE SET time_updated=MAX(time_updated, excluded.time_updated)`)
-		if err != nil {
+		if err := insertRowVersions(ctx, tx, entries); err != nil {
 			return err
-		}
-		defer func() { _ = stmt.Close() }()
-		for _, e := range entries {
-			if _, err := stmt.ExecContext(ctx, e.Table, e.PK, e.TimeUpdated); err != nil {
-				return err
-			}
 		}
 	}
 
 	return tx.Commit()
 }
 
-// AppendBatch inserts records in a single transaction with one prepared
-// statement. Downloading a 1000-record page previously paid one autocommit
-// (and one statement prepare) per record.
+// valuesPlaceholders renders "(?,?,?),(?,?,?)" for rows×cols bound values.
+func valuesPlaceholders(rows, cols int) string {
+	one := "(" + strings.TrimSuffix(strings.Repeat("?,", cols), ",") + ")"
+
+	return strings.TrimSuffix(strings.Repeat(one+",", rows), ",")
+}
+
+// insertRowVersions upserts entries in one statement per chunk (500 rows
+// = 1500 parameters) instead of one Exec per entry through database/sql.
+// Duplicate (table, pk) pairs inside a chunk upsert sequentially, so the
+// MAX() semantics match per-row execution exactly.
+func insertRowVersions(ctx context.Context, tx *sql.Tx, entries []RowVersionEntry) error {
+	const chunkRows = 500
+	stmts := map[int]*sql.Stmt{}
+	defer func() {
+		for _, stmt := range stmts {
+			_ = stmt.Close()
+		}
+	}()
+	var args []any
+	for start := 0; start < len(entries); start += chunkRows {
+		end := min(start+chunkRows, len(entries))
+		n := end - start
+		stmt, ok := stmts[n]
+		if !ok {
+			var err error
+			q := `INSERT INTO row_versions(table_name, pk, time_updated) VALUES` + valuesPlaceholders(n, 3) + ` ON CONFLICT(table_name, pk) DO UPDATE SET time_updated=MAX(time_updated, excluded.time_updated)` //nolint:gosec // valuesPlaceholders renders only (?,...) placeholders; every value is a bound parameter
+			stmt, err = tx.PrepareContext(ctx, q)
+			if err != nil {
+				return err
+			}
+			stmts[n] = stmt
+		}
+		args = args[:0]
+		for _, e := range entries[start:end] {
+			args = append(args, e.Table, e.PK, e.TimeUpdated)
+		}
+		if _, err := stmt.ExecContext(ctx, args...); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// AppendBatch inserts records in a single transaction, one multi-row
+// INSERT per chunk of 100 records (800 parameters) instead of one Exec
+// per record through database/sql. Downloading a 1000-record page
+// previously paid one autocommit (and one statement prepare) per record,
+// then one Exec per record.
 func (s *Store) AppendBatch(ctx context.Context, recs []*Record) error {
 	if len(recs) == 0 {
 		return nil
@@ -228,14 +267,32 @@ func (s *Store) AppendBatch(ctx context.Context, recs []*Record) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT OR IGNORE INTO records(id, host, tag, idx, version, timestamp, nonce, data) VALUES(?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = stmt.Close() }()
-	for _, r := range recs {
-		if _, err := stmt.ExecContext(ctx, r.ID, r.Host, r.Tag, r.Idx, r.Version, r.Timestamp, r.Nonce, r.Data); err != nil {
+	const chunkRows = 100
+	stmts := map[int]*sql.Stmt{}
+	defer func() {
+		for _, stmt := range stmts {
+			_ = stmt.Close()
+		}
+	}()
+	var args []any
+	for start := 0; start < len(recs); start += chunkRows {
+		end := min(start+chunkRows, len(recs))
+		n := end - start
+		stmt, ok := stmts[n]
+		if !ok {
+			var err error
+			stmt, err = tx.PrepareContext(ctx,
+				`INSERT OR IGNORE INTO records(id, host, tag, idx, version, timestamp, nonce, data) VALUES`+valuesPlaceholders(n, 8)) //nolint:gosec // valuesPlaceholders renders only (?,...) placeholders; every value is a bound parameter
+			if err != nil {
+				return err
+			}
+			stmts[n] = stmt
+		}
+		args = args[:0]
+		for _, r := range recs[start:end] {
+			args = append(args, r.ID, r.Host, r.Tag, r.Idx, r.Version, r.Timestamp, r.Nonce, r.Data)
+		}
+		if _, err := stmt.ExecContext(ctx, args...); err != nil {
 			return err
 		}
 	}
@@ -331,17 +388,8 @@ func (s *Store) SetRowVersions(ctx context.Context, entries []RowVersionEntry) e
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO row_versions(table_name, pk, time_updated) VALUES(?,?,?)
-		 ON CONFLICT(table_name, pk) DO UPDATE SET time_updated=MAX(time_updated, excluded.time_updated)`)
-	if err != nil {
+	if err := insertRowVersions(ctx, tx, entries); err != nil {
 		return err
-	}
-	defer func() { _ = stmt.Close() }()
-	for _, e := range entries {
-		if _, err := stmt.ExecContext(ctx, e.Table, e.PK, e.TimeUpdated); err != nil {
-			return err
-		}
 	}
 
 	return tx.Commit()
