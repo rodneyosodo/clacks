@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
@@ -324,7 +325,7 @@ func TestApplyCursorStopsAtGapAndReplaysLegacyHole(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := &recordingSource{}
-	if _, _, err := b.applySource(ctx, src); err != nil {
+	if _, _, _, err := b.applySource(ctx, src); err != nil {
 		t.Fatal("apply with gap:", err)
 	}
 	if !containsPK(src.applied, "ses_3") {
@@ -370,8 +371,10 @@ func TestSyncQuarantinesUndecryptableHost(t *testing.T) {
 	}
 
 	// A different key (newSession generates one): its records are
-	// undecryptable to anyone holding `good`'s key.
-	rogue := newSession(t, url, tok, "host-rogue")
+	// undecryptable to anyone holding `good`'s key. The host name sorts
+	// before "host-good", so the rogue series is visited first: if a bad
+	// series ever aborted the loop again, the good host would not apply.
+	rogue := newSession(t, url, tok, "host-0-rogue")
 	seedRecords(t, rogue, 2)
 	if err := rogue.Sync(ctx); err != nil {
 		t.Fatal("rogue sync:", err)
@@ -391,7 +394,7 @@ func TestSyncQuarantinesUndecryptableHost(t *testing.T) {
 	if cursor, err := b.Store.AppliedCursor(ctx, "host-good", "opencode"); err != nil || cursor != 2 {
 		t.Fatalf("good cursor = %d, %v; want 2", cursor, err)
 	}
-	if cursor, err := b.Store.AppliedCursor(ctx, "host-rogue", "opencode"); err != nil || cursor != -1 {
+	if cursor, err := b.Store.AppliedCursor(ctx, "host-0-rogue", "opencode"); err != nil || cursor != -1 {
 		t.Fatalf("rogue cursor = %d, %v; want -1 (held, retried next sync)", cursor, err)
 	}
 
@@ -424,5 +427,217 @@ func TestSyncWrongKeyIsFatal(t *testing.T) {
 	}
 	if len(src.applied) != 0 {
 		t.Fatalf("nothing should apply under a wrong key, got %v", src.applied)
+	}
+}
+
+// seedEncryptedRecord appends one record for host, encrypted under an
+// explicit key, to s's store and uploads it to the server.
+func seedEncryptedRecord(t *testing.T, s *Session, host string, key [32]byte, pk string) {
+	t.Helper()
+	ctx := t.Context()
+	idx, err := s.Store.NextIdx(ctx, host, "opencode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := record.NewRecordID()
+	changes := []record.Change{{
+		Table: "session", PK: pk, TimeUpdated: int64(idx), //nolint:gosec // G115: test record indices are tiny
+		Columns: map[string]any{"id": pk},
+	}}
+	nonce, data, err := record.EncodePayload(key, aadFor(id, host, "opencode", idx), changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &record.Record{
+		ID: id, Host: host, Tag: "opencode", Idx: idx,
+		Timestamp: record.NowMicros(), Nonce: nonce, Data: data,
+	}
+	if err := s.Store.Append(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Client.Upload(ctx, []*record.Record{rec}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSyncStopsSeriesAtUndecryptableRecord: records after an undecryptable
+// one in the same series must not be applied this run — they may depend on
+// the missing parent (a child change whose parent session is in the bad
+// record would fail the source's foreign keys) and a later tombstone must
+// not be applied only to be replayed against a newer local row while the
+// cursor is held. Other hosts still apply.
+func TestSyncStopsSeriesAtUndecryptableRecord(t *testing.T) {
+	url, tok := newTransferServer(t)
+	ctx := t.Context()
+
+	good := newSession(t, url, tok, "host-good")
+	seedRecords(t, good, 3)
+	if err := good.Sync(ctx); err != nil {
+		t.Fatal("good sync:", err)
+	}
+
+	// Rogue host (sorts first): idx 0 under its own key, idx 1 under the
+	// good key — decryptable, but behind the bad record.
+	rogue := newSession(t, url, tok, "host-0-rogue")
+	seedRecords(t, rogue, 1)
+	if err := rogue.Sync(ctx); err != nil {
+		t.Fatal("rogue sync:", err)
+	}
+	seedEncryptedRecord(t, rogue, "host-0-rogue", good.Key, "ses_child_of_bad")
+
+	b := newSession(t, url, tok, "host-b")
+	b.Key = good.Key
+	src := &recordingSource{}
+	b.Sources = []source.Source{src}
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b sync:", err)
+	}
+	if containsPK(src.applied, "ses_child_of_bad") {
+		t.Fatalf("record after the undecryptable one must not apply, got %v", src.applied)
+	}
+	if !containsPK(src.applied, "ses_2") {
+		t.Fatalf("good host should still apply, got %v", src.applied)
+	}
+	if cursor, err := b.Store.AppliedCursor(ctx, "host-0-rogue", "opencode"); err != nil || cursor != -1 {
+		t.Fatalf("rogue cursor = %d, %v; want -1", cursor, err)
+	}
+}
+
+// TestSyncHistoricalCursorProvesCurrentKey: a series that applied record 0
+// under the current key and then gains an undecryptable record 1 must be
+// quarantined, not reported as a wrong local key, on the next sync — even
+// though nothing new decrypts in that run. The applied cursor record
+// itself is the proof, re-decrypted under the current key.
+func TestSyncHistoricalCursorProvesCurrentKey(t *testing.T) {
+	url, tok := newTransferServer(t)
+	ctx := t.Context()
+
+	a := newSession(t, url, tok, "host-a")
+	seedRecords(t, a, 1)
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal("a sync:", err)
+	}
+
+	b := newSession(t, url, tok, "host-b")
+	b.Key = a.Key
+	src := &recordingSource{}
+	b.Sources = []source.Source{src}
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b first sync:", err)
+	}
+	if cursor, err := b.Store.AppliedCursor(ctx, "host-a", "opencode"); err != nil || cursor != 0 {
+		t.Fatalf("cursor = %d, %v; want 0", cursor, err)
+	}
+
+	otherKey, err := crypto.NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedEncryptedRecord(t, a, "host-a", otherKey, "ses_bad")
+	src.applied = nil
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b sync with corrupt record 1:", err)
+	}
+	if len(src.applied) != 0 {
+		t.Fatalf("nothing new should apply, got %v", src.applied)
+	}
+	if cursor, err := b.Store.AppliedCursor(ctx, "host-a", "opencode"); err != nil || cursor != 0 {
+		t.Fatalf("cursor = %d, %v; want 0 (held at the bad record)", cursor, err)
+	}
+}
+
+// TestSyncHistoricalCursorUnderOldKeyDoesNotProve: a cursor written under
+// a previous key must not bless a changed local key. After switching to a
+// wrong key, a new undecryptable record is a wrong-key failure, not a
+// quarantined rogue host.
+func TestSyncHistoricalCursorUnderOldKeyDoesNotProve(t *testing.T) {
+	url, tok := newTransferServer(t)
+	ctx := t.Context()
+
+	a := newSession(t, url, tok, "host-a")
+	seedRecords(t, a, 2)
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal("a sync:", err)
+	}
+
+	b := newSession(t, url, tok, "host-b")
+	b.Key = a.Key
+	src := &recordingSource{}
+	b.Sources = []source.Source{src}
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b first sync:", err)
+	}
+
+	badKey, err := crypto.NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedEncryptedRecord(t, a, "host-a", badKey, "ses_bad")
+	otherKey, err := crypto.NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Key = otherKey // local key changed; the cursor above was under a.Key
+	err = b.Sync(ctx)
+	if err == nil || !strings.Contains(err.Error(), "wrong key") {
+		t.Fatalf("sync after key change err = %v, want a wrong-key failure", err)
+	}
+}
+
+// failFirstSource fails its first Apply call, then records normally.
+type failFirstSource struct {
+	recordingSource
+
+	calls int
+}
+
+func (f *failFirstSource) Apply(ctx context.Context, changes []record.Change) error {
+	f.calls++
+	if f.calls == 1 {
+		return errors.New("boom: change applied without its parent")
+	}
+
+	return f.recordingSource.Apply(ctx, changes)
+}
+
+// TestSyncIsolatesApplyFailurePerHost: a series the source rejects must
+// not stop later healthy hosts from applying. Sync returns an aggregated
+// error at the end (the failure is not swallowed), with the failed
+// series' cursor held for retry.
+func TestSyncIsolatesApplyFailurePerHost(t *testing.T) {
+	url, tok := newTransferServer(t)
+	ctx := t.Context()
+
+	good := newSession(t, url, tok, "host-good")
+	seedRecords(t, good, 3)
+	if err := good.Sync(ctx); err != nil {
+		t.Fatal("good sync:", err)
+	}
+
+	// Decryptable by b (same key), but its host sorts first and the
+	// source rejects its first batch.
+	bad := newSession(t, url, tok, "host-0-badapply")
+	bad.Key = good.Key
+	seedRecords(t, bad, 2)
+	if err := bad.Sync(ctx); err != nil {
+		t.Fatal("bad-apply host sync:", err)
+	}
+
+	b := newSession(t, url, tok, "host-b")
+	b.Key = good.Key
+	src := &failFirstSource{}
+	b.Sources = []source.Source{src}
+	err := b.Sync(ctx)
+	if err == nil || !strings.Contains(err.Error(), "apply failed") {
+		t.Fatalf("sync err = %v, want an aggregated apply failure", err)
+	}
+	if !containsPK(src.applied, "ses_2") {
+		t.Fatalf("good host should still apply after the failed series, got %v", src.applied)
+	}
+	if cursor, err := b.Store.AppliedCursor(ctx, "host-0-badapply", "opencode"); err != nil || cursor != -1 {
+		t.Fatalf("failed series cursor = %d, %v; want -1 (held for retry)", cursor, err)
+	}
+	if cursor, err := b.Store.AppliedCursor(ctx, "host-good", "opencode"); err != nil || cursor != 2 {
+		t.Fatalf("good cursor = %d, %v; want 2", cursor, err)
 	}
 }

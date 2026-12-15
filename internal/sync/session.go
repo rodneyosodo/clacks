@@ -92,20 +92,43 @@ func (s *Session) Sync(ctx context.Context) error {
 
 	// 3. Apply records from other hosts past the applied cursor.
 	var skipped []undecryptableSeries
+	var failures []applyFailure
 	decrypted := 0
 	for _, src := range s.Sources {
-		skips, ok, err := s.applySource(ctx, src)
+		skips, fails, ok, err := s.applySource(ctx, src)
 		if err != nil {
 			return fmt.Errorf("apply %s: %w", src.Tag(), err)
 		}
 		skipped = append(skipped, skips...)
+		failures = append(failures, fails...)
 		decrypted += ok
+	}
+	for _, f := range failures {
+		slog.Error("skipping a series whose changes failed to apply; it will be retried next sync",
+			slog.String("host", f.Host), slog.String("tag", f.Tag), slog.Any("error", f.Err))
 	}
 	if err := s.reportSkipped(ctx, skipped, decrypted); err != nil {
 		return err
 	}
+	if len(failures) > 0 {
+		errs := make([]error, len(failures))
+		for i, f := range failures {
+			errs[i] = fmt.Errorf("%s/%s: %w", f.Host, f.Tag, f.Err)
+		}
+
+		return fmt.Errorf("apply failed for %d series (other hosts applied): %w", len(failures), errors.Join(errs...))
+	}
 
 	return nil
+}
+
+// applyFailure is one foreign series whose decoded changes the source
+// rejected. The series is isolated (cursor held, retried next sync) so it
+// cannot stop later healthy hosts from applying.
+type applyFailure struct {
+	Host string
+	Tag  string
+	Err  error
 }
 
 // reportSkipped logs each quarantined series, or returns a wrong-key
@@ -122,11 +145,11 @@ func (s *Session) reportSkipped(ctx context.Context, skipped []undecryptableSeri
 	// are retried next sync, while every other host still applies. That
 	// is only safe to treat as non-fatal when this machine's key is
 	// demonstrably right — some foreign record decrypted just now, or a
-	// foreign series was applied in an earlier sync. If nothing foreign
-	// has ever decrypted, the local key is almost certainly the wrong
-	// one: fail loudly.
+	// previously applied record still decrypts under the current key. If
+	// nothing foreign decrypts under the current key, the local key is
+	// almost certainly the wrong one: fail loudly.
 	if decrypted == 0 {
-		proven, err := s.hasProvenSeries(ctx, skipped)
+		proven, err := s.hasProvenSeries(ctx)
 		if err != nil {
 			return err
 		}
@@ -156,28 +179,40 @@ type undecryptableSeries struct {
 	Err      error
 }
 
-// hasProvenSeries reports whether any foreign series besides the skipped
-// ones has been applied before (applied cursor at or past 0): proof this
-// machine's key is the account key, so a failing series is the rogue one
-// rather than everything being undecryptable.
-func (s *Session) hasProvenSeries(ctx context.Context, skipped []undecryptableSeries) (bool, error) {
-	skip := make(map[string]bool, len(skipped))
-	for _, sk := range skipped {
-		skip[sk.Host+"\x00"+sk.Tag] = true
-	}
+// hasProvenSeries reports whether this machine's current key is the
+// account key, proven by a previously applied record still decrypting
+// under it. The record at each foreign series' applied cursor is
+// re-decrypted: a cursor alone proves only that *some* key applied the
+// series in the past, which after a local key change must not bless the
+// new (wrong) key — and conversely a series that is skipped today must
+// not lose its proof if its earlier records applied under the current
+// key. Re-decrypting binds the proof to s.Key with no schema change and
+// works for cursors written before this check existed.
+func (s *Session) hasProvenSeries(ctx context.Context) (bool, error) {
 	status, err := s.Store.Status(ctx)
 	if err != nil {
 		return false, err
 	}
 	for _, ser := range status.SortedSeries() {
-		if ser.Host == s.HostID || skip[ser.Host+"\x00"+ser.Tag] {
+		if ser.Host == s.HostID {
 			continue
 		}
 		cursor, err := s.Store.AppliedCursor(ctx, ser.Host, ser.Tag)
 		if err != nil {
 			return false, err
 		}
-		if cursor >= 0 {
+		if cursor < 0 {
+			continue
+		}
+		recs, err := s.Store.List(ctx, ser.Host, ser.Tag, uint64(cursor), 1)
+		if err != nil {
+			return false, err
+		}
+		if len(recs) == 0 || recs[0].Idx != uint64(cursor) {
+			continue
+		}
+		r := recs[0]
+		if _, err := record.DecodePayload(s.Key, aadFor(r.ID, r.Host, r.Tag, r.Idx), r.Nonce, r.Data); err == nil {
 			return true, nil
 		}
 	}
@@ -501,136 +536,202 @@ func (s *Session) download(ctx context.Context, host, tag string, remoteMax uint
 }
 
 // applySource applies every foreign series for src. It returns the series
-// that had undecryptable records (skipped, cursor held) and how many
-// foreign records decrypted successfully this call.
-func (s *Session) applySource(ctx context.Context, src source.Source) ([]undecryptableSeries, int, error) {
+// that had undecryptable records (skipped, cursor held), the series whose
+// changes the source rejected (isolated, cursor held), and how many
+// foreign records were decrypted and passed to the source this call.
+func (s *Session) applySource(ctx context.Context, src source.Source) ([]undecryptableSeries, []applyFailure, int, error) {
 	status, err := s.Store.Status(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	tags, ok := statusKeys(status, src.Tag())
 	if !ok {
-		return nil, 0, nil
+		return nil, nil, 0, nil
 	}
 	var skipped []undecryptableSeries
+	var failures []applyFailure
 	decrypted := 0
 	for _, host := range tags {
 		if host == s.HostID {
 			continue
 		}
-		cursor, err := s.Store.AppliedCursor(ctx, host, src.Tag())
-		if err != nil {
-			return nil, 0, err
-		}
-		start := uint64(0)
-		if cursor >= 0 {
-			start = uint64(cursor) + 1
-		}
-		// Replay marker (see download): an earlier sync advanced the
-		// cursor past a since-filled hole; start below the cursor so the
-		// filled record is applied this time.
-		markerKey := replayKey(host, src.Tag())
-		hasReplay := false
-		if marker, err := s.Store.MetaGet(ctx, markerKey); err != nil {
-			return nil, 0, err
-		} else if marker != "" {
-			if from, err := strconv.ParseUint(marker, 10, 64); err == nil && from < start {
-				start = from
-				hasReplay = true
-			}
-		}
 		maxIdx, _ := status.MaxIdx(host, src.Tag())
-		batchStart := start
-		// blocked latches at the first gap/deferred record across ALL
-		// batches of this call: later records still apply (idempotent
-		// replay), but the cursor must never move past the earliest
-		// unapplied index or that record would be skipped forever.
-		blocked := false
-		haveAdvance := false
-		var lastAdvanceTo uint64
-		seriesSkip := undecryptableSeries{Host: host, Tag: src.Tag()}
-		for batchStart <= maxIdx {
-			recs, err := s.Store.List(ctx, host, src.Tag(), batchStart, 100)
-			if err != nil {
-				return nil, 0, err
-			}
-			if len(recs) == 0 {
-				break
-			}
-			recChanges, deferred, undecryptable, err := s.applyRecords(ctx, src, recs)
-			if err != nil {
-				return nil, 0, err
-			}
-			decrypted += len(recs) - len(undecryptable)
-			for idx, uerr := range undecryptable {
-				if seriesSkip.Count == 0 || idx < seriesSkip.FirstIdx {
-					seriesSkip.FirstIdx, seriesSkip.Err = idx, uerr
-				}
-				seriesSkip.Count++
-			}
-			// Advance the cursor only over records the source fully
-			// applied. A record containing a deferred change (e.g.
-			// session_part rows this database cannot hold yet) stops the
-			// watermark: later records still applied above, and
-			// re-applying them next sync is idempotent, but the deferred
-			// records replay once the source can hold them. Only the
-			// final watermark matters, so write it once per batch
-			// instead of once per record.
-			wasBlocked := blocked
-			var advanceTo uint64
-			advance := false
-			// Stop at the first index gap too: advancing past a missing
-			// record would skip it forever once it downloads. Records
-			// beyond the gap still applied above and replay idempotently.
-			expected := batchStart
-			for i, r := range recs {
-				// An undecryptable record blocks the cursor exactly like
-				// a deferred or missing one: it stays unapplied and is
-				// retried next sync (e.g. once that machine's key is
-				// fixed), while later records still apply above.
-				if _, bad := undecryptable[r.Idx]; r.Idx != expected || bad || hasAnyKey(recChanges[i], deferred) {
-					blocked = true
-
-					break
-				}
-				advanceTo, advance = r.Idx, true
-				expected++
-			}
-			if advance && !wasBlocked {
-				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), advanceTo); err != nil {
-					return nil, 0, err
-				}
-				lastAdvanceTo, haveAdvance = advanceTo, true
-			}
-			batchStart = recs[len(recs)-1].Idx + 1
+		skip, fail, ok, err := s.applySeries(ctx, src, host, maxIdx)
+		if err != nil {
+			return nil, nil, 0, err
 		}
-		// Replay complete once the cursor has re-advanced contiguously
-		// to (or past) its previous watermark without hitting a block.
-		if hasReplay && !blocked && haveAdvance && (cursor < 0 || lastAdvanceTo >= uint64(cursor)) {
-			if err := s.Store.MetaSet(ctx, markerKey, ""); err != nil {
-				return nil, 0, err
-			}
+		decrypted += ok
+		if skip.Count > 0 {
+			skipped = append(skipped, skip)
 		}
-		if seriesSkip.Count > 0 {
-			skipped = append(skipped, seriesSkip)
+		if fail != nil {
+			failures = append(failures, *fail)
 		}
-		_ = ctx
 	}
 
-	return skipped, decrypted, nil
+	return skipped, failures, decrypted, nil
+}
+
+// applySeries applies one foreign series for src, stopping at the first
+// undecryptable record or source-rejected batch. It returns the series'
+// undecryptable summary (Count 0 when none), an apply failure when the
+// source rejected a batch, and how many records were decrypted and
+// passed to the source. Store errors and context cancellation are
+// returned as err (fatal to the whole sync).
+func (s *Session) applySeries(ctx context.Context, src source.Source, host string, maxIdx uint64) (undecryptableSeries, *applyFailure, int, error) {
+	var zero undecryptableSeries
+	decrypted := 0
+	cursor, err := s.Store.AppliedCursor(ctx, host, src.Tag())
+	if err != nil {
+		return zero, nil, 0, err
+	}
+	start := uint64(0)
+	if cursor >= 0 {
+		start = uint64(cursor) + 1
+	}
+	// Replay marker (see download): an earlier sync advanced the
+	// cursor past a since-filled hole; start below the cursor so the
+	// filled record is applied this time.
+	markerKey := replayKey(host, src.Tag())
+	hasReplay := false
+	if marker, err := s.Store.MetaGet(ctx, markerKey); err != nil {
+		return zero, nil, 0, err
+	} else if marker != "" {
+		if from, err := strconv.ParseUint(marker, 10, 64); err == nil && from < start {
+			start = from
+			hasReplay = true
+		}
+	}
+	batchStart := start
+	// blocked latches at the first gap/deferred record across ALL
+	// batches of this call: later records still apply (idempotent
+	// replay), but the cursor must never move past the earliest
+	// unapplied index or that record would be skipped forever.
+	blocked := false
+	haveAdvance := false
+	var lastAdvanceTo uint64
+	seriesSkip := undecryptableSeries{Host: host, Tag: src.Tag()}
+	for batchStart <= maxIdx {
+		recs, err := s.Store.List(ctx, host, src.Tag(), batchStart, 100)
+		if err != nil {
+			return zero, nil, 0, err
+		}
+		if len(recs) == 0 {
+			break
+		}
+		recChanges, deferred, undecryptable, err := s.applyRecords(ctx, src, recs)
+		if err != nil {
+			// Isolate this series: its changes may depend on a
+			// record this source cannot hold (or cannot decrypt,
+			// handled below), and failing here must not stop later
+			// healthy hosts from applying. Sync reports the
+			// failure aggregated at the end; the held cursor
+			// retries this series next sync.
+			if ctx.Err() != nil {
+				return zero, nil, 0, err
+			}
+
+			return seriesSkip, &applyFailure{Host: host, Tag: src.Tag(), Err: err}, decrypted, nil
+		}
+		// Only records before the first undecryptable one were
+		// passed to the source (see applyRecords); count just those.
+		if len(undecryptable) > 0 {
+			firstBad := recs[len(recs)-1].Idx
+			for idx := range undecryptable {
+				firstBad = min(firstBad, idx)
+			}
+			for _, r := range recs {
+				if r.Idx < firstBad {
+					decrypted++
+				}
+			}
+		} else {
+			decrypted += len(recs)
+		}
+		for idx, uerr := range undecryptable {
+			if seriesSkip.Count == 0 || idx < seriesSkip.FirstIdx {
+				seriesSkip.FirstIdx, seriesSkip.Err = idx, uerr
+			}
+			seriesSkip.Count++
+		}
+		// Advance the cursor only over records the source fully
+		// applied. A record containing a deferred change (e.g.
+		// session_part rows this database cannot hold yet) stops the
+		// watermark: later records still applied above, and
+		// re-applying them next sync is idempotent, but the deferred
+		// records replay once the source can hold them. Only the
+		// final watermark matters, so write it once per batch
+		// instead of once per record.
+		wasBlocked := blocked
+		var advanceTo uint64
+		advance := false
+		// Stop at the first index gap too: advancing past a missing
+		// record would skip it forever once it downloads. Records
+		// beyond the gap still applied above and replay idempotently.
+		expected := batchStart
+		for i, r := range recs {
+			// An undecryptable record blocks the cursor: it stays
+			// unapplied and is retried next sync (e.g. once that
+			// machine's key is fixed). Unlike a gap or a deferred
+			// record, nothing past it in this series was applied
+			// (applyRecords stops there), so no later tombstone can
+			// be replayed against a newer local row and no child
+			// change can be applied without its missing parent.
+			if _, bad := undecryptable[r.Idx]; r.Idx != expected || bad || hasAnyKey(recChanges[i], deferred) {
+				blocked = true
+
+				break
+			}
+			advanceTo, advance = r.Idx, true
+			expected++
+		}
+		if advance && !wasBlocked {
+			if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), advanceTo); err != nil {
+				return zero, nil, 0, err
+			}
+			lastAdvanceTo, haveAdvance = advanceTo, true
+		}
+		if len(undecryptable) > 0 {
+			// Stop this series here this run (see above); later
+			// hosts still apply. The cursor stays held before
+			// the first undecryptable record.
+			break
+		}
+		batchStart = recs[len(recs)-1].Idx + 1
+	}
+	// Replay complete once the cursor has re-advanced contiguously
+	// to (or past) its previous watermark without hitting a block.
+	if hasReplay && !blocked && haveAdvance && (cursor < 0 || lastAdvanceTo >= uint64(cursor)) {
+		if err := s.Store.MetaSet(ctx, markerKey, ""); err != nil {
+			return zero, nil, 0, err
+		}
+	}
+
+	return seriesSkip, nil, decrypted, nil
 }
 
 // applyRecords decodes one batch, applies it to the source, and records
 // echo-suppression row versions. It returns the per-record changes and the
 // deferred-skip keys so the caller can advance the applied cursor only
 // over fully-applied contiguous records, plus the records that failed to
-// decrypt (skipped here; the caller holds the cursor at them, see Sync).
+// decrypt (skipped here; the caller holds the cursor at them and stops
+// the series, see Sync). Nothing at or after the first undecryptable
+// record is passed to the source.
 func (s *Session) applyRecords(ctx context.Context, src source.Source, recs []*record.Record) ([][]record.Change, map[string]bool, map[uint64]error, error) {
 	// Decode per record so the applied cursor can stop at the first
 	// record the source deferred (see applySource).
 	recChanges := make([][]record.Change, len(recs))
 	undecryptable := map[uint64]error{}
 	var changes []record.Change
+	// stopped latches at the first undecryptable record: from there on
+	// nothing in this series is passed to the source this run. A later
+	// record may depend on the missing one (e.g. a message whose session
+	// is in the bad record), and applying a later tombstone only to have
+	// the held cursor replay it next sync could delete a newer row
+	// recreated locally in between. Records after the bad one are still
+	// decode-checked so the quarantine count is accurate; the caller
+	// then stops the series (see applySource).
+	stopped := false
 	for i, r := range recs {
 		aad := aadFor(r.ID, r.Host, r.Tag, r.Idx)
 		ch, err := record.DecodePayload(s.Key, aad, r.Nonce, r.Data)
@@ -641,11 +742,14 @@ func (s *Session) applyRecords(ctx context.Context, src source.Source, recs []*r
 			// quarantine this series or whether the local key itself
 			// is wrong (nothing at all decrypted).
 			undecryptable[r.Idx] = err
+			stopped = true
 
 			continue
 		}
 		recChanges[i] = ch
-		changes = append(changes, ch...)
+		if !stopped {
+			changes = append(changes, ch...)
+		}
 	}
 	if len(changes) > 0 {
 		slog.Info("applying remote changes", slog.String("tag", src.Tag()), slog.Int("changes", len(changes)))
