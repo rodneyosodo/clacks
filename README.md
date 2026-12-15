@@ -116,6 +116,10 @@ Sessions should now appear in opencode on machine B. If opencode is already runn
 
 The server holds one stream per machine, so sync is a mesh rather than a set of pairs: a session written on any machine reaches every other machine as records propagate. Propagation is store-and-forward, so a change made on A is not visible on C until C has synced once _and_ A has synced again — expect roughly one sync round per hop, and run `clacks sync` on each machine when you want everything caught up.
 
+A machine with no key file generates a fresh key on its first sync (and warns that it did). Only do that on the first machine: on any later machine, install the mnemonic from step 3 _before_ the first sync, or it will generate a different key and upload records nobody else can decrypt. If that happens, other machines log `skipping undecryptable records from another machine` naming the host: that host's records stay unapplied (and are retried each sync) while everything else syncs normally.
+
+Installing the correct mnemonic on that machine only fixes encryption of records it creates afterwards — records already uploaded under the wrong key stay undecryptable, and since their rows are covered by `row_versions`, a normal sync will not re-emit them. To recover that machine's history: install the correct mnemonic there, delete its old records on the server (`DELETE FROM records WHERE owner = '<user>' AND host = '<host>'` in the server database) and any local copies already downloaded (`DELETE FROM records WHERE host = '<host>'` in each machine's `clacks.db`), then run `clacks sync --force` on that machine to re-emit all of its rows under the correct key. The forced sync re-emits the full history, so expect a large upload; it does not remove the old undecryptable records — the deletes above do that. If the host is stray or dead and its history is not needed, the deletes alone are enough.
+
 ### 5. Keep it in sync
 
 ```sh
