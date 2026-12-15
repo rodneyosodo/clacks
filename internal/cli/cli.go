@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -89,36 +90,67 @@ func insecureFromEnv() bool {
 // loadKey resolves the sync key from CLACKS_KEY (mnemonic) or the key file,
 // generating and saving one on first run.
 func loadKey() [32]byte {
-	if m := os.Getenv("CLACKS_KEY"); m != "" {
-		k, err := crypto.KeyFromMnemonic(strings.TrimSpace(m))
-		if err != nil {
-			fail(fmt.Errorf("bad CLACKS_KEY: %w", err))
-		}
-
-		return k
-	}
-	kp := paths.KeyPath()
-	if data, err := os.ReadFile(kp); err == nil {
-		if k, err := crypto.KeyFromMnemonic(strings.TrimSpace(string(data))); err == nil {
-			return k
-		}
-	}
-	k, err := crypto.NewKey()
+	k, err := resolveKey()
 	if err != nil {
-		fail(fmt.Errorf("keygen: %w", err))
-	}
-	m, err := crypto.ToMnemonic(k)
-	if err != nil {
-		fail(fmt.Errorf("mnemonic: %w", err))
-	}
-	if err := os.MkdirAll(paths.ClacksHome(), 0o755); err != nil {
-		fail(fmt.Errorf("clacks home: %w", err))
-	}
-	if err := os.WriteFile(kp, []byte(m+"\n"), 0o600); err != nil {
-		fail(fmt.Errorf("key save: %w", err))
+		fail(err)
 	}
 
 	return k
+}
+
+// resolveKey is loadKey without the exit, so tests can exercise it.
+//
+// A key file that exists but does not parse is fatal, never overwritten:
+// silently generating a fresh key in its place makes this machine encrypt
+// records no other machine can decrypt (and vice versa), poisoning the
+// account. Generation happens only when there is no key file at all —
+// the first-run flow on the machine that originates the key — and is
+// logged loudly, because running it on a machine that was supposed to
+// receive an existing mnemonic produces exactly that poisoning.
+func resolveKey() ([32]byte, error) {
+	var zero [32]byte
+	if m := os.Getenv("CLACKS_KEY"); m != "" {
+		k, err := crypto.KeyFromMnemonic(strings.TrimSpace(m))
+		if err != nil {
+			return zero, fmt.Errorf("bad CLACKS_KEY: %w", err)
+		}
+
+		return k, nil
+	}
+	kp := paths.KeyPath()
+	data, err := os.ReadFile(kp)
+	switch {
+	case err == nil:
+		k, err := crypto.KeyFromMnemonic(strings.TrimSpace(string(data)))
+		if err != nil {
+			return zero, fmt.Errorf("bad key file %s: %w (refusing to overwrite it with a new key; fix it, or remove it if this machine should generate a fresh one)", kp, err)
+		}
+
+		return k, nil
+	case errors.Is(err, os.ErrNotExist):
+		// First run on this machine: fall through and generate.
+	default:
+		return zero, fmt.Errorf("read key file %s: %w", kp, err)
+	}
+	k, err := crypto.NewKey()
+	if err != nil {
+		return zero, fmt.Errorf("keygen: %w", err)
+	}
+	m, err := crypto.ToMnemonic(k)
+	if err != nil {
+		return zero, fmt.Errorf("mnemonic: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(kp), 0o755); err != nil {
+		return zero, fmt.Errorf("clacks home: %w", err)
+	}
+	if err := os.WriteFile(kp, []byte(m+"\n"), 0o600); err != nil {
+		return zero, fmt.Errorf("key save: %w", err)
+	}
+	slog.Warn("no key file found; generated a new sync key",
+		slog.String("path", kp),
+		slog.String("hint", "copy this machine's key to every other machine (`clacks key`) before they sync, or machines will generate different keys and be unable to decrypt each other's records"))
+
+	return k, nil
 }
 
 func opencodeSource(cfg *config.Config) *opencode.Source {

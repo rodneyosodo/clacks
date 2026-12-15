@@ -116,6 +116,8 @@ Sessions should now appear in opencode on machine B. If opencode is already runn
 
 The server holds one stream per machine, so sync is a mesh rather than a set of pairs: a session written on any machine reaches every other machine as records propagate. Propagation is store-and-forward, so a change made on A is not visible on C until C has synced once _and_ A has synced again — expect roughly one sync round per hop, and run `clacks sync` on each machine when you want everything caught up.
 
+A machine with no key file generates a fresh key on its first sync (and warns that it did). Only do that on the first machine: on any later machine, install the mnemonic from step 3 _before_ the first sync, or it will generate a different key and upload records nobody else can decrypt. If that happens, other machines log `skipping undecryptable records from another machine` naming the host: that host's records stay unapplied (and are retried each sync) while everything else syncs normally. Fix that machine's key, or — if the host is stray or dead — delete its rows on the server (`DELETE FROM records WHERE owner = '<user>' AND host = '<host>'` in the server database) and any local copies already downloaded (`DELETE FROM records WHERE host = '<host>'` in each machine's `clacks.db`).
+
 ### 5. Keep it in sync
 
 ```sh

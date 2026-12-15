@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -90,13 +91,98 @@ func (s *Session) Sync(ctx context.Context) error {
 	}
 
 	// 3. Apply records from other hosts past the applied cursor.
+	var skipped []undecryptableSeries
+	decrypted := 0
 	for _, src := range s.Sources {
-		if err := s.applySource(ctx, src); err != nil {
+		skips, ok, err := s.applySource(ctx, src)
+		if err != nil {
 			return fmt.Errorf("apply %s: %w", src.Tag(), err)
 		}
+		skipped = append(skipped, skips...)
+		decrypted += ok
+	}
+	if err := s.reportSkipped(ctx, skipped, decrypted); err != nil {
+		return err
 	}
 
 	return nil
+}
+
+// reportSkipped logs each quarantined series, or returns a wrong-key
+// error when the local key cannot be proven right (see Sync).
+func (s *Session) reportSkipped(ctx context.Context, skipped []undecryptableSeries, decrypted int) error {
+	if len(skipped) == 0 {
+		return nil
+	}
+	// An undecryptable record used to abort the whole sync, so one host
+	// that synced with a different key (e.g. a fresh machine or container
+	// that generated its own key instead of receiving this account's
+	// mnemonic) bricked sync for every machine, forever. Quarantine such
+	// series instead: their records stay unapplied behind the cursor and
+	// are retried next sync, while every other host still applies. That
+	// is only safe to treat as non-fatal when this machine's key is
+	// demonstrably right — some foreign record decrypted just now, or a
+	// foreign series was applied in an earlier sync. If nothing foreign
+	// has ever decrypted, the local key is almost certainly the wrong
+	// one: fail loudly.
+	if decrypted == 0 {
+		proven, err := s.hasProvenSeries(ctx, skipped)
+		if err != nil {
+			return err
+		}
+		if !proven {
+			first := skipped[0]
+
+			return fmt.Errorf("decrypt %s/%d: %w (wrong key? run `clacks key` on the other machine and install that mnemonic here)", first.Host, first.FirstIdx, first.Err)
+		}
+	}
+	for _, sk := range skipped {
+		slog.Error("skipping undecryptable records from another machine; their host synced with a different key, or the records are corrupt",
+			slog.String("host", sk.Host), slog.String("tag", sk.Tag),
+			slog.Uint64("first_idx", sk.FirstIdx), slog.Int("count", sk.Count),
+			slog.Any("error", sk.Err))
+	}
+
+	return nil
+}
+
+// undecryptableSeries summarises one foreign series whose records could
+// not be decrypted under this machine's key.
+type undecryptableSeries struct {
+	Host     string
+	Tag      string
+	FirstIdx uint64
+	Count    int
+	Err      error
+}
+
+// hasProvenSeries reports whether any foreign series besides the skipped
+// ones has been applied before (applied cursor at or past 0): proof this
+// machine's key is the account key, so a failing series is the rogue one
+// rather than everything being undecryptable.
+func (s *Session) hasProvenSeries(ctx context.Context, skipped []undecryptableSeries) (bool, error) {
+	skip := make(map[string]bool, len(skipped))
+	for _, sk := range skipped {
+		skip[sk.Host+"\x00"+sk.Tag] = true
+	}
+	status, err := s.Store.Status(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, ser := range status.SortedSeries() {
+		if ser.Host == s.HostID || skip[ser.Host+"\x00"+ser.Tag] {
+			continue
+		}
+		cursor, err := s.Store.AppliedCursor(ctx, ser.Host, ser.Tag)
+		if err != nil {
+			return false, err
+		}
+		if cursor >= 0 {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 func (s *Session) scanSource(ctx context.Context, src source.Source) error {
@@ -414,22 +500,27 @@ func (s *Session) download(ctx context.Context, host, tag string, remoteMax uint
 	})
 }
 
-func (s *Session) applySource(ctx context.Context, src source.Source) error {
+// applySource applies every foreign series for src. It returns the series
+// that had undecryptable records (skipped, cursor held) and how many
+// foreign records decrypted successfully this call.
+func (s *Session) applySource(ctx context.Context, src source.Source) ([]undecryptableSeries, int, error) {
 	status, err := s.Store.Status(ctx)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	tags, ok := statusKeys(status, src.Tag())
 	if !ok {
-		return nil
+		return nil, 0, nil
 	}
+	var skipped []undecryptableSeries
+	decrypted := 0
 	for _, host := range tags {
 		if host == s.HostID {
 			continue
 		}
 		cursor, err := s.Store.AppliedCursor(ctx, host, src.Tag())
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		start := uint64(0)
 		if cursor >= 0 {
@@ -441,7 +532,7 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 		markerKey := replayKey(host, src.Tag())
 		hasReplay := false
 		if marker, err := s.Store.MetaGet(ctx, markerKey); err != nil {
-			return err
+			return nil, 0, err
 		} else if marker != "" {
 			if from, err := strconv.ParseUint(marker, 10, 64); err == nil && from < start {
 				start = from
@@ -457,17 +548,25 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 		blocked := false
 		haveAdvance := false
 		var lastAdvanceTo uint64
+		seriesSkip := undecryptableSeries{Host: host, Tag: src.Tag()}
 		for batchStart <= maxIdx {
 			recs, err := s.Store.List(ctx, host, src.Tag(), batchStart, 100)
 			if err != nil {
-				return err
+				return nil, 0, err
 			}
 			if len(recs) == 0 {
 				break
 			}
-			recChanges, deferred, err := s.applyRecords(ctx, src, host, recs)
+			recChanges, deferred, undecryptable, err := s.applyRecords(ctx, src, recs)
 			if err != nil {
-				return err
+				return nil, 0, err
+			}
+			decrypted += len(recs) - len(undecryptable)
+			for idx, uerr := range undecryptable {
+				if seriesSkip.Count == 0 || idx < seriesSkip.FirstIdx {
+					seriesSkip.FirstIdx, seriesSkip.Err = idx, uerr
+				}
+				seriesSkip.Count++
 			}
 			// Advance the cursor only over records the source fully
 			// applied. A record containing a deferred change (e.g.
@@ -485,7 +584,11 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			// beyond the gap still applied above and replay idempotently.
 			expected := batchStart
 			for i, r := range recs {
-				if r.Idx != expected || hasAnyKey(recChanges[i], deferred) {
+				// An undecryptable record blocks the cursor exactly like
+				// a deferred or missing one: it stays unapplied and is
+				// retried next sync (e.g. once that machine's key is
+				// fixed), while later records still apply above.
+				if _, bad := undecryptable[r.Idx]; r.Idx != expected || bad || hasAnyKey(recChanges[i], deferred) {
 					blocked = true
 
 					break
@@ -495,7 +598,7 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 			}
 			if advance && !wasBlocked {
 				if err := s.Store.SetAppliedCursor(ctx, host, src.Tag(), advanceTo); err != nil {
-					return err
+					return nil, 0, err
 				}
 				lastAdvanceTo, haveAdvance = advanceTo, true
 			}
@@ -505,29 +608,41 @@ func (s *Session) applySource(ctx context.Context, src source.Source) error {
 		// to (or past) its previous watermark without hitting a block.
 		if hasReplay && !blocked && haveAdvance && (cursor < 0 || lastAdvanceTo >= uint64(cursor)) {
 			if err := s.Store.MetaSet(ctx, markerKey, ""); err != nil {
-				return err
+				return nil, 0, err
 			}
+		}
+		if seriesSkip.Count > 0 {
+			skipped = append(skipped, seriesSkip)
 		}
 		_ = ctx
 	}
 
-	return nil
+	return skipped, decrypted, nil
 }
 
 // applyRecords decodes one batch, applies it to the source, and records
 // echo-suppression row versions. It returns the per-record changes and the
 // deferred-skip keys so the caller can advance the applied cursor only
-// over fully-applied contiguous records.
-func (s *Session) applyRecords(ctx context.Context, src source.Source, host string, recs []*record.Record) ([][]record.Change, map[string]bool, error) {
+// over fully-applied contiguous records, plus the records that failed to
+// decrypt (skipped here; the caller holds the cursor at them, see Sync).
+func (s *Session) applyRecords(ctx context.Context, src source.Source, recs []*record.Record) ([][]record.Change, map[string]bool, map[uint64]error, error) {
 	// Decode per record so the applied cursor can stop at the first
 	// record the source deferred (see applySource).
 	recChanges := make([][]record.Change, len(recs))
+	undecryptable := map[uint64]error{}
 	var changes []record.Change
 	for i, r := range recs {
 		aad := aadFor(r.ID, r.Host, r.Tag, r.Idx)
 		ch, err := record.DecodePayload(s.Key, aad, r.Nonce, r.Data)
 		if err != nil {
-			return nil, nil, fmt.Errorf("decrypt %s/%d: %w (wrong key? run `clacks key` on the other machine)", host, r.Idx, err)
+			// Not fatal here: one host synced with a different key
+			// (or one corrupt record) must not brick sync for every
+			// other host. Sync decides whether the caller can
+			// quarantine this series or whether the local key itself
+			// is wrong (nothing at all decrypted).
+			undecryptable[r.Idx] = err
+
+			continue
 		}
 		recChanges[i] = ch
 		changes = append(changes, ch...)
@@ -535,7 +650,7 @@ func (s *Session) applyRecords(ctx context.Context, src source.Source, host stri
 	if len(changes) > 0 {
 		slog.Info("applying remote changes", slog.String("tag", src.Tag()), slog.Int("changes", len(changes)))
 		if err := src.Apply(ctx, changes); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		logSourceWarnings(src)
 	}
@@ -551,10 +666,10 @@ func (s *Session) applyRecords(ctx context.Context, src source.Source, host stri
 		entries = append(entries, record.RowVersionEntry{Table: ch.Table, PK: ch.PK, TimeUpdated: ch.TimeUpdated})
 	}
 	if err := s.Store.SetRowVersions(ctx, entries); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return recChanges, deferred, nil
+	return recChanges, deferred, undecryptable, nil
 }
 
 // jumpPastEmpty handles an empty download range in a sparse series: it
@@ -652,6 +767,9 @@ func statusKeys(status record.Status, tag string) ([]string, bool) {
 	if len(hosts) == 0 {
 		return nil, false
 	}
+	// Deterministic host order: map iteration would otherwise apply (and
+	// report failures) in a different order on every sync.
+	slices.Sort(hosts)
 
 	return hosts, true
 }

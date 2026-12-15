@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/rodneyosodo/clacks/internal/client"
@@ -323,7 +324,7 @@ func TestApplyCursorStopsAtGapAndReplaysLegacyHole(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := &recordingSource{}
-	if err := b.applySource(ctx, src); err != nil {
+	if _, _, err := b.applySource(ctx, src); err != nil {
 		t.Fatal("apply with gap:", err)
 	}
 	if !containsPK(src.applied, "ses_3") {
@@ -349,5 +350,79 @@ func TestApplyCursorStopsAtGapAndReplaysLegacyHole(t *testing.T) {
 	cursor, err = b.Store.AppliedCursor(ctx, "host-a", "opencode")
 	if err != nil || cursor != 4 {
 		t.Fatalf("cursor after replay = %d, %v; want 4", cursor, err)
+	}
+}
+
+// TestSyncQuarantinesUndecryptableHost: a host that synced with a different
+// key (its records cannot be decrypted here) must not brick sync. The good
+// host still applies and advances its cursor, the rogue series stays
+// unapplied behind cursor -1 for a later retry once its key is fixed, and
+// Sync itself succeeds because this machine's key demonstrably works for
+// the account.
+func TestSyncQuarantinesUndecryptableHost(t *testing.T) {
+	url, tok := newTransferServer(t)
+	ctx := t.Context()
+
+	good := newSession(t, url, tok, "host-good")
+	seedRecords(t, good, 3)
+	if err := good.Sync(ctx); err != nil {
+		t.Fatal("good sync:", err)
+	}
+
+	// A different key (newSession generates one): its records are
+	// undecryptable to anyone holding `good`'s key.
+	rogue := newSession(t, url, tok, "host-rogue")
+	seedRecords(t, rogue, 2)
+	if err := rogue.Sync(ctx); err != nil {
+		t.Fatal("rogue sync:", err)
+	}
+
+	b := newSession(t, url, tok, "host-b")
+	b.Key = good.Key
+	src := &recordingSource{}
+	b.Sources = []source.Source{src}
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b sync with rogue host present:", err)
+	}
+	// ses_2 exists only on the good host (rogue seeded 2 records).
+	if !containsPK(src.applied, "ses_2") {
+		t.Fatalf("good host's records should still apply, got %v", src.applied)
+	}
+	if cursor, err := b.Store.AppliedCursor(ctx, "host-good", "opencode"); err != nil || cursor != 2 {
+		t.Fatalf("good cursor = %d, %v; want 2", cursor, err)
+	}
+	if cursor, err := b.Store.AppliedCursor(ctx, "host-rogue", "opencode"); err != nil || cursor != -1 {
+		t.Fatalf("rogue cursor = %d, %v; want -1 (held, retried next sync)", cursor, err)
+	}
+
+	// A second sync is a clean no-op for the good host and still succeeds.
+	src.applied = nil
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal("b second sync:", err)
+	}
+}
+
+// TestSyncWrongKeyIsFatal: when no foreign record decrypts at all, the
+// local key is the wrong one and sync must fail with the wrong-key hint
+// rather than silently quarantining the whole account.
+func TestSyncWrongKeyIsFatal(t *testing.T) {
+	url, tok := newTransferServer(t)
+	ctx := t.Context()
+
+	a := newSession(t, url, tok, "host-a")
+	seedRecords(t, a, 3)
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal("a sync:", err)
+	}
+
+	b := newSession(t, url, tok, "host-b") // fresh random key: wrong key
+	src := &recordingSource{}
+	b.Sources = []source.Source{src}
+	err := b.Sync(ctx)
+	if err == nil || !strings.Contains(err.Error(), "wrong key") {
+		t.Fatalf("sync with wrong key err = %v, want a wrong-key failure", err)
+	}
+	if len(src.applied) != 0 {
+		t.Fatalf("nothing should apply under a wrong key, got %v", src.applied)
 	}
 }
