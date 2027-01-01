@@ -30,7 +30,7 @@ RUN CGO_ENABLED=${CGO_ENABLED} GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -X 'main.buildTime=${TIME}'" \
     -o /clacks ./cmd/clacks
 
-FROM alpine:3.24
+FROM alpine:3.25
 LABEL org.opencontainers.image.source=https://github.com/rodneyosodo/clacks
 LABEL org.opencontainers.image.licenses=MIT
 
